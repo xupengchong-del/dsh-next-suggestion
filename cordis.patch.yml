@@ -1,0 +1,8 @@
+# dsh-next-suggestion bundle patch — inserts the plugin row into the profile composition,
+# plus its own auxiliary-model preference row (per-task model choice; falls back to the
+# shared auxiliary model when left unset).
+- insert:
+    - id: dsh-next-suggestion
+      name: dsh-next-suggestion
+    - id: auxiliary-model-next-suggestion
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
