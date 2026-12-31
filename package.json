@@ -1,6 +1,6 @@
 {
   "name": "dsh-next-suggestion",
-  "version": "0.6.10",
+  "version": "0.6.11",
   "description": "Follow-up message suggestion for DeepSeek Harness: auxiliary-model-generated next user message after each turn, inline ghost suggestion (Tab accepts) or bar below, settings section, auto-send within an auto-follow window, and timed auto-answer for confirmation choice cards (recommended option, or first option when none is recommended).",
   "author": "xupengchong-del",
   "license": "MIT",
