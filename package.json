@@ -1,6 +1,6 @@
 {
   "name": "dsh-next-suggestion",
-  "version": "0.12.0",
+  "version": "0.14.4",
   "description": "Model-reviewed project follow-ups for DeepSeek Harness with session evidence, host-side unattended delivery, editable suggestions and timed choice cards.",
   "author": "xupengchong-del",
   "license": "MIT",
@@ -23,7 +23,10 @@
     "lib/index.js",
     "lib/shared.js",
     "lib/progress.js",
+    "lib/subagents.js",
     "lib/intent.js",
+    "lib/goals.js",
+    "lib/evidence.js",
     "lib/project.js",
     "lib/client.js",
     "lib/client.js.map",
@@ -32,7 +35,7 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "check": "node --check lib/index.js && node --check lib/progress.js && node --check lib/intent.js && node --check lib/project.js && node --check lib/shared.js",
+    "check": "node --check lib/index.js && node --check lib/progress.js && node --check lib/subagents.js && node --check lib/intent.js && node --check lib/goals.js && node --check lib/evidence.js && node --check lib/project.js && node --check lib/shared.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {

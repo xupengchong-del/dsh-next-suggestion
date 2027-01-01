@@ -62,11 +62,13 @@ test('等待子任务结束期间用户输入使待发送建议失效', async t 
   const h = await host(t, { autoSend: true })
   const deferred = Promise.withResolvers()
   h.services.subagents = { waitForTreeWork: () => deferred.promise }
-  await h.turn(current, plan('nudge'), approved)
+  await h.turn(current)
   await h.tick(10000)
+  assert.equal(h.calls.length, 0)
   h.fire('turn/start')
   deferred.resolve()
   await h.tick(10000)
+  assert.equal(h.calls.length, 0)
   assert.equal(h.sent.length, 0)
 })
 
@@ -101,7 +103,7 @@ test('失败后保留未投递建议，不重复发送', async t => {
   assert.equal(h.route().autoSendPending, false)
 })
 
-test('不接管子代理和 dsh 原生目标', async t => {
+test('不接管子代理、活动或暂停的原生目标，以及缺少有效身份的终态', async t => {
   const h = await host(t, { autoSend: true })
   h.session.header.delegationDepth = 1
   await h.turn(current)

@@ -86,11 +86,13 @@ export async function host(t, config = {}, table = new Map(), projects = new Map
       },
     },
   }, config)
-  const fire = (type, data = {}, seq) => events.get('session/event')(session, { type, data, seq })
+  const emit = (name, ...args) => events.get(name)?.(...args)
+  const fire = (type, data = {}, seq) => emit('session/event', session, { type, data, seq })
   const tick = async ms => { t.mock.timers.tick(ms); await setImmediate() }
+  const respond = (...answers) => replies.push(...answers)
   async function turn(messages, ...answers) {
     session.messages = messages
-    replies.push(...answers)
+    respond(...answers)
     fire('turn/start')
     fire('turn/end', { reason: { kind: 'completed' } }, session.seq === undefined ? undefined : session.seq - 1)
     await tick(500)
@@ -127,6 +129,6 @@ export async function host(t, config = {}, table = new Map(), projects = new Map
     assert.equal(replies.length, 0, '模型调用次数不足')
     assert.ok(!warnings.some(w => w.includes('未声明的模型调用')), '出现计划外的模型调用')
   })
-  return { turn, route, projects, settings, update, setSessionAuto, fire, tick, values, calls, sent, agent, config, session, services, warnings, unload,
+  return { turn, respond, route, projects, settings, update, setSessionAuto, emit, fire, tick, values, calls, sent, agent, config, session, services, warnings, unload,
     dispose: () => events.get('session/disposed')(session) }
 }
