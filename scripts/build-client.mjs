@@ -1,6 +1,6 @@
 import { build } from 'esbuild'
 
-const id = 'dsh-next-suggestion'
+import { PLUGIN_NAME as id } from '../lib/shared.js'
 
 await build({
   entryPoints: ['src/client/index.tsx'],

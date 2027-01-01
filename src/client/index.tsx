@@ -5,34 +5,22 @@
  *   box (through the conversation.input.placeholder chain slot); Tab fills the
  *   draft (editable), Esc dismisses. When the draft already holds text, the
  *   suggestion falls back to a bar under the composer.
- * - Auto-send: when the auto-send switch is on and the session is still inside
- *   the auto-follow window (the later of session creation and the last time the
- *   auto-send switch was turned on, plus hours), the suggestion is filled and
- *   submitted automatically after a short delay.
- * - A settings section registered under the Settings shell with three controls:
- *   enable suggestions, auto-send, and the auto-follow hours cap (default 24).
+ * - The host schedules unattended follow-ups. This client can veto a pending send.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 
-const ENDPOINT = '/_plugins/dsh-next-suggestion/suggestion'
-const SETTINGS_ENDPOINT = '/_plugins/dsh-next-suggestion/settings'
-const POLL_MS = 1200
-/** Settings namespace served by the host half of this plugin. */
-const SETTINGS_NS = 'dsh-next-suggestion'
-const DEFAULT_AUTO_FOLLOW_HOURS = 24
-const MIN_AUTO_FOLLOW_HOURS = 1
-const MAX_AUTO_FOLLOW_HOURS = 720
-const DEFAULT_AUTO_ANSWER_MINUTES = 3
-const MIN_AUTO_ANSWER_MINUTES = 1
-const MAX_AUTO_ANSWER_MINUTES = 1440
-/** 选择框自动确认的扫描间隔与设置刷新间隔。 */
+import {
+  PLUGIN_NAME as SETTINGS_NS, SUGGESTION_PATH as ENDPOINT, SETTINGS_PATH as SETTINGS_ENDPOINT, sessionURL,
+  CANCEL_HEADER, INSIGHT_KIND, POLL_MS, DEFAULT_AUTO_FOLLOW_HOURS, MIN_AUTO_FOLLOW_HOURS, MAX_AUTO_FOLLOW_HOURS,
+  DEFAULT_AUTO_ANSWER_MINUTES, MIN_AUTO_ANSWER_MINUTES, MAX_AUTO_ANSWER_MINUTES,
+} from '../../lib/shared.js'
+
 const AUTO_ANSWER_SCAN_MS = 500
-const AUTO_ANSWER_SETTINGS_REFRESH_MS = 3000
-/** Delay after filling the draft before submitting, so the editor state settles. */
-const SUBMIT_DELAY_MS = 200
-/** Window to confirm the submission actually left the composer. */
-const SUBMIT_CONFIRM_MS = 1600
-
+const SETTINGS_REFRESH_MS = 3000
+const MINUTE_MS = 60_000
+const COMPOSER_SELECTOR = '[data-composer-card][data-composer-session]'
+const AUTO_SEND_LABEL = '建议自动发送'
+const FOLLOW_INFO_ID = SETTINGS_NS + '-follow-info'
 interface SuggestionSnapshot {
   seq: number
   status: 'idle' | 'thinking' | 'ready' | 'empty' | 'error'
@@ -43,7 +31,9 @@ interface SuggestionSnapshot {
   enabled: boolean
   autoSend: boolean
   autoFollowHours: number
-  autoSendAllowed: boolean
+  autoSendPending: boolean
+  kind?: string
+  counts?: string
 }
 
 const EMPTY_SNAPSHOT: SuggestionSnapshot = {
@@ -56,11 +46,12 @@ const EMPTY_SNAPSHOT: SuggestionSnapshot = {
   enabled: true,
   autoSend: false,
   autoFollowHours: DEFAULT_AUTO_FOLLOW_HOURS,
-  autoSendAllowed: false,
+  autoSendPending: false,
 }
 
 interface SettingsValue {
   enabled?: boolean
+  progressOnly?: boolean
   autoSend?: boolean
   autoFollowHours?: number
   autoAnswer?: boolean
@@ -78,7 +69,6 @@ interface SettingsSnapshot {
 
 interface InputActionsLike {
   setDraft(text: string): void
-  submit?(mode?: string): void
 }
 
 interface InputSnapshotLike {
@@ -98,7 +88,11 @@ interface SuggestionBarProps {
   ghost?: GhostController
 }
 
-type AutoPhase = 'idle' | 'filling' | 'submitting' | 'failed'
+const KIND_LABELS: Record<string, string> = {
+  [INSIGHT_KIND]: '值得核实',
+  focus: '已核对原话', nudge: '跟进进度', independent: '推进独立事项', confirm: '完成确认',
+  review: '核对项目目标', deliveryError: '续发失败', blocked: '其余工作需要人工处理',
+}
 
 /** Chain component for conversation.input.placeholder: the dim in-box suggestion. */
 function GhostPlaceholder({ matched }: { matched?: { text?: string } }) {
@@ -110,28 +104,25 @@ function GhostPlaceholder({ matched }: { matched?: { text?: string } }) {
 function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionBarProps) {
   const [snapshot, setSnapshot] = useState<SuggestionSnapshot>(EMPTY_SNAPSHOT)
   const [dismissedSeq, setDismissedSeq] = useState(-1)
-  const [autoPhase, setAutoPhase] = useState<AutoPhase>('idle')
+  const [cancelError, setCancelError] = useState(false)
 
   // The slot runtime passes useInput as a hook selecting from the composer input state.
-  const readDraft = useInput ?? ((selector: (state: InputSnapshotLike | undefined) => unknown) => selector(undefined))
+  const readDraft = useInput ?? (<T,>(selector: (state: InputSnapshotLike | undefined) => T) => selector(undefined))
   const draft = readDraft((state) => state?.draft ?? '')
   const hasAttachments = readDraft((state) => (state?.attachmentIds?.length ?? 0) > 0)
 
-  const draftRef = useRef('')
-  draftRef.current = draft
-  const autoSeqRef = useRef(-1)
-  const timersRef = useRef<{ submit?: ReturnType<typeof setTimeout>; confirm?: ReturnType<typeof setTimeout> }>({})
+  const editing = draft.trim() !== '' || hasAttachments
+  const currentSession = useRef(sessionId)
+  const cancelled = useRef(-1)
+  const [owner, setOwner] = useState(sessionId)
 
-  // Session switch: drop the previous session's state and pending timers.
   useEffect(() => {
+    currentSession.current = sessionId
+    setOwner(sessionId)
     setSnapshot(EMPTY_SNAPSHOT)
     setDismissedSeq(-1)
-    setAutoPhase('idle')
-    autoSeqRef.current = -1
-    const timers = timersRef.current
-    if (timers.submit !== undefined) clearTimeout(timers.submit)
-    if (timers.confirm !== undefined) clearTimeout(timers.confirm)
-    timersRef.current = {}
+    setCancelError(false)
+    cancelled.current = -1
   }, [sessionId])
 
   // Poll the host route for the latest snapshot.
@@ -141,7 +132,7 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
 
     async function refresh() {
       try {
-        const res = await fetch(`${ENDPOINT}?session=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+        const res = await fetch(sessionURL(ENDPOINT, sessionId), { cache: 'no-store' })
         if (res.ok) {
           const data = (await res.json()) as SuggestionSnapshot
           if (alive) setSnapshot(data)
@@ -160,28 +151,33 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
     }
   }, [sessionId])
 
-  // Clear pending timers on unmount.
-  useEffect(() => () => {
-    const timers = timersRef.current
-    if (timers.submit !== undefined) clearTimeout(timers.submit)
-    if (timers.confirm !== undefined) clearTimeout(timers.confirm)
-    timersRef.current = {}
-  }, [])
-
+  const enabled = owner === sessionId && snapshot.enabled
   const ready = snapshot.status === 'ready' && snapshot.text.trim() !== ''
-  const enabled = snapshot.enabled !== false
-  const canAuto = ready
-    && enabled
-    && snapshot.autoSend === true
-    && snapshot.autoSendAllowed === true
-    && inputActions !== undefined
-    && dismissedSeq !== snapshot.seq
-  const autoActive = (autoPhase === 'filling' || autoPhase === 'submitting') && autoSeqRef.current === snapshot.seq
-  const visible = ready && enabled && dismissedSeq !== snapshot.seq && !autoActive
-  const hasDraft = draft.trim() !== ''
-  // Inline ghost shows inside the composer while it is empty; typed text or attachments fall back to the bar below.
-  const inlineEligible = visible && !hasDraft && !hasAttachments
-  const showBar = visible && (hasDraft || hasAttachments)
+  const visible = ready && enabled && dismissedSeq !== snapshot.seq
+  const pending = visible && snapshot.autoSendPending
+  const inlineEligible = visible && !editing
+  const showBar = visible && editing
+  const label = [KIND_LABELS[snapshot.kind ?? ''], snapshot.counts].filter(Boolean).join(' · ') || '后续建议'
+
+  function cancelSend() {
+    const seq = snapshot.seq
+    if (!pending || cancelled.current === seq) return
+    cancelled.current = seq
+    void fetch(sessionURL(ENDPOINT, sessionId), {
+      method: 'POST', headers: { [CANCEL_HEADER]: String(seq) }, keepalive: true,
+    }).then(res => {
+      if (!res.ok) throw new Error('cancel failed')
+      if (currentSession.current === sessionId) setCancelError(false)
+    }).catch(() => {
+      if (currentSession.current !== sessionId || cancelled.current !== seq) return
+      cancelled.current = -1
+      setCancelError(true)
+    })
+  }
+
+  useEffect(() => {
+    if (editing) cancelSend()
+  }, [editing, pending, snapshot])
 
   // Publish the in-box ghost through the placeholder chain while eligible.
   useEffect(() => {
@@ -201,11 +197,12 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
       const active = document.activeElement
-      const card = active instanceof Element ? active.closest('[data-composer-card]') : null
+      const card = active instanceof Element ? active.closest(COMPOSER_SELECTOR) : null
       if (!(card instanceof HTMLElement) || card.dataset.composerSession !== sessionId) return
       if (event.key === 'Tab' && !event.shiftKey) {
         event.preventDefault()
         event.stopPropagation()
+        cancelSend()
         try {
           inputActions.setDraft(snapshot.text)
         } catch {
@@ -215,76 +212,21 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
       } else if (event.key === 'Escape' && !event.shiftKey) {
         event.preventDefault()
         event.stopPropagation()
+        cancelSend()
         setDismissedSeq(snapshot.seq)
       }
     }
     document.addEventListener('keydown', onKeyDown, true)
     return () => document.removeEventListener('keydown', onKeyDown, true)
-  }, [inlineEligible, inputActions, sessionId, snapshot.text, snapshot.seq])
-
-  // Auto-send: fill the draft, then submit only if the draft still holds the suggestion.
-  useEffect(() => {
-    if (!canAuto || inputActions === undefined) return
-    if (autoSeqRef.current === snapshot.seq) return
-    // Never overwrite a draft the user is writing.
-    if (draftRef.current.trim() !== '') return
-
-    const seq = snapshot.seq
-    const text = snapshot.text
-    autoSeqRef.current = seq
-
-    const timers = timersRef.current
-    if (timers.submit !== undefined) clearTimeout(timers.submit)
-    if (timers.confirm !== undefined) clearTimeout(timers.confirm)
-
-    setAutoPhase('filling')
-    try {
-      inputActions.setDraft(text)
-    } catch {
-      setAutoPhase('failed')
-      return
-    }
-
-    timers.submit = setTimeout(() => {
-      if (draftRef.current.trim() !== text.trim()) {
-        setAutoPhase('failed')
-        return
-      }
-      try {
-        inputActions.submit?.('queue')
-      } catch {
-        setAutoPhase('failed')
-        return
-      }
-      setAutoPhase('submitting')
-      timers.confirm = setTimeout(() => {
-        // Draft cleared means the message left the composer; still-identical draft means it did not.
-        if (draftRef.current.trim() === text.trim()) {
-          setAutoPhase('failed')
-        } else {
-          // Consume this suggestion so it is not shown again while the new turn runs.
-          setDismissedSeq(seq)
-          setAutoPhase('idle')
-        }
-      }, SUBMIT_CONFIRM_MS)
-    }, SUBMIT_DELAY_MS)
-  }, [canAuto, draft, snapshot.seq, snapshot.text, inputActions])
+  }, [inlineEligible, inputActions, sessionId, snapshot.text, snapshot.seq, pending])
 
   if (!enabled) return null
-
-  if (autoActive) {
-    return (
-      <div className="dns-bar dns-bar-auto" data-next-suggestion={sessionId}>
-        <span className="dns-bar-label">后续建议</span>
-        <span className="dns-bar-text">正在自动发送：{snapshot.text}</span>
-      </div>
-    )
-  }
-
+  if (cancelError && snapshot.autoSendPending) return <div className="dns-bar" role="alert">未能撤销自动发送，请检查连接。</div>
+  if (snapshot.kind === 'blocked') return <div className="dns-hint" role="status">{label}</div>
   if (inlineEligible) {
     return (
       <div className="dns-hint" data-next-suggestion={sessionId}>
-        <span className="dns-hint-text">按 Tab 采纳建议，Esc 忽略</span>
+        <span className="dns-hint-text">{label} · {pending ? '即将自动发送，Esc 取消' : 'Tab 采纳，Esc 忽略'}</span>
       </div>
     )
   }
@@ -292,6 +234,7 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
   if (!showBar) return null
 
   function accept() {
+    cancelSend()
     const text = snapshot.text
     try {
       inputActions?.setDraft(text)
@@ -303,12 +246,13 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
   }
 
   function skip() {
+    cancelSend()
     setDismissedSeq(snapshot.seq)
   }
 
   return (
     <div className="dns-bar" data-next-suggestion={sessionId}>
-      <span className="dns-bar-label">后续建议</span>
+      <span className="dns-bar-label" title={label}>{KIND_LABELS[snapshot.kind ?? ''] ?? '后续建议'}</span>
       <span className="dns-bar-text">{snapshot.text}</span>
       <button type="button" className="dns-bar-accept" onClick={accept}>采纳填入</button>
       <button type="button" className="dns-bar-skip" onClick={skip}>跳过</button>
@@ -316,43 +260,95 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
   )
 }
 
-function SettingsRow({ title, description, checked, disabled, onChange }: {
+function SettingsRow({ title, description, checked, disabled, onChange, switchHint }: {
   title: string
   description: string
   checked: boolean
   disabled?: boolean
   onChange: (next: boolean) => void
+  switchHint?: string
 }) {
+  const hintId = useId()
+  const control = (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={title}
+      aria-describedby={switchHint ? hintId : undefined}
+      disabled={disabled}
+      className={`dns-switch${checked ? ' dns-switch-on' : ''}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="dns-switch-thumb" />
+    </button>
+  )
   return (
     <div className="dns-set-row">
       <div className="dns-set-copy">
         <div className="dns-set-title">{title}</div>
         <div className="dns-set-desc">{description}</div>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={title}
-        disabled={disabled}
-        className={`dns-switch${checked ? ' dns-switch-on' : ''}`}
-        onClick={() => onChange(!checked)}
-      >
-        <span className="dns-switch-thumb" />
-      </button>
+      {switchHint ? (
+        <div className="dns-switch-info">
+          <span aria-hidden="true">{checked ? '开' : '关'}</span>
+          {control}
+          <span id={hintId} className="dns-set-desc">{switchHint}</span>
+        </div>
+      ) : control}
     </div>
   )
+}
+
+interface FollowTiming {
+  autoSendSince: number
+  deadline: number
+  sessionDeadline?: number
+  now: number
+}
+
+type ClockListener = (timing: FollowTiming | null) => void
+type SubscribeClock = (listener: ClockListener) => () => void
+const localTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false })
+
+function remainingTime(ms: number) {
+  if (ms <= 0) return '已到期'
+  if (ms < MINUTE_MS) return '还剩不到 1 分钟'
+  const minutes = Math.ceil(ms / MINUTE_MS)
+  if (minutes < 60) return `还剩 ${minutes} 分钟`
+  return `还剩 ${Math.floor(minutes / 60)} 小时 ${String(minutes % 60).padStart(2, '0')} 分钟`
+}
+
+function FollowClock({ subscribe }: { subscribe: SubscribeClock }) {
+  const [clock, setClock] = useState<FollowTiming | null>()
+  useEffect(() => subscribe(setClock), [subscribe])
+
+  if (clock === undefined) return <div className="dns-set-desc">正在读取跟进时限…</div>
+  if (!clock) return <div className="dns-set-desc">暂时无法读取跟进时限，正在重试。</div>
+  const { autoSendSince, deadline, sessionDeadline, now } = clock
+  const line = (label: string, end: number, start?: number) => (
+    <div className="dns-clock">
+      <span>{label} · <strong role="timer">{remainingTime(end - now)}</strong></span>
+      <span>{start !== undefined && <>{localTime.format(start)} 开始 · </>}{localTime.format(end)} 到期</span>
+    </div>
+  )
+  return <>
+    {sessionDeadline !== undefined && line('当前会话', sessionDeadline)}
+    {line('开启时已有的会话', deadline, autoSendSince)}
+  </>
 }
 
 interface SettingsSectionProps {
   useSettings: <T>(selector: (snapshot: SettingsSnapshot | undefined) => T) => T
   save: (field: string, value: unknown) => Promise<boolean>
+  subscribeClock: SubscribeClock
 }
 
-function SettingsSection({ useSettings, save }: SettingsSectionProps) {
+function SettingsSection({ useSettings, save, subscribeClock }: SettingsSectionProps) {
   const ready = useSettings((s) => s?.status === 'ready')
   const writable = useSettings((s) => s?.writable !== false)
   const enabled = useSettings((s) => s?.value?.enabled !== false)
+  const progressOnly = useSettings((s) => s?.value?.progressOnly === true)
   const autoSend = useSettings((s) => s?.value?.autoSend === true)
   const hours = useSettings((s) => {
     const value = Number(s?.value?.autoFollowHours)
@@ -465,16 +461,30 @@ function SettingsSection({ useSettings, save }: SettingsSectionProps) {
         onChange={(next) => { void commit('enabled', next, '已保存') }}
       />
       <SettingsRow
-        title="建议自动发送"
-        description="开启后，预测出的建议经短暂缓冲自动填入并发送；关闭则只显示建议条，由用户手动采纳。用户输入框已有草稿时不会覆盖。"
+        title="只催进度"
+        description="开启后只催进度。关闭时，模型会对照你的真实用法和本轮结果，主动提醒可能遗漏的问题。需要你判断的追问只在手动模式下提示。"
+        checked={progressOnly}
+        disabled={disabled}
+        onChange={(next) => { void commit('progressOnly', next, '已保存') }}
+      />
+      <SettingsRow
+        title={AUTO_SEND_LABEL}
+        switchHint={autoSend ? '关掉再打开后重置计时' : '打开后重置计时'}
+        description="开启后由运行中的 dsh 宿主在每个符合条件的会话中自动续发，切换页面后仍会继续。不会改写草稿或发送附件。页面检测到正在编辑时会尝试取消本次续发。"
         checked={autoSend}
         disabled={disabled}
         onChange={(next) => { void commit('autoSend', next, '已保存') }}
       />
       <div className="dns-set-row">
         <div className="dns-set-copy">
-          <div className="dns-set-title">自主跟进时长上限</div>
-          <div className="dns-set-desc">从会话创建时刻与“建议自动发送”开关最近一次打开时刻中较晚者起算。在该时长（小时）内，开启“建议自动发送”后会自动发送预测的后续消息；超过时限后只显示建议条，不再自动发送。默认 {DEFAULT_AUTO_FOLLOW_HOURS} 小时，可设 {MIN_AUTO_FOLLOW_HOURS}–{MAX_AUTO_FOLLOW_HOURS} 小时。</div>
+          <div className="dns-set-title">自主跟进时长上限 <span className="dns-set-unit">（{MIN_AUTO_FOLLOW_HOURS}–{MAX_AUTO_FOLLOW_HOURS} 小时，默认 {DEFAULT_AUTO_FOLLOW_HOURS} 小时）</span></div>
+          <div id={FOLLOW_INFO_ID}>
+            {ready && (autoSend ? <>
+              <FollowClock key={hours} subscribe={subscribeClock} />
+              {!enabled && <div className="dns-set-desc">总开关已关闭，计时继续，暂停发送。</div>}
+            </> : <div className="dns-set-desc">自动发送已关闭，开启后从 {hours} 小时开始计时。</div>)}
+            <div className="dns-set-desc">新会话从创建时起算，到期后只显示建议，不自动续期。修改时长不重置起点，宿主重启会重新计时。</div>
+          </div>
         </div>
         <div className="dns-set-number">
           <input
@@ -486,6 +496,7 @@ function SettingsSection({ useSettings, save }: SettingsSectionProps) {
             value={hoursText}
             disabled={disabled}
             aria-label="自主跟进时长上限（小时）"
+            aria-describedby={FOLLOW_INFO_ID}
             onChange={(event) => setHoursText(event.target.value)}
             onBlur={commitHours}
             onKeyDown={(event) => {
@@ -560,7 +571,7 @@ function SettingsSection({ useSettings, save }: SettingsSectionProps) {
       <div className="dns-set-row dns-set-row-column">
         <div className="dns-set-copy">
           <div className="dns-set-title">提示词断言</div>
-          <div className="dns-set-desc">这里填写的自定义要求会放在系统提示词最前面，优先级最高、必须严格遵循；如与内置要求冲突，以你添加的为准。一行一条，保存后下一轮生成生效。此处只显示并保存你添加的内容，系统内置提示词不会显示。</div>
+          <div className="dns-set-desc">每行一条，保存后下一轮优先参考。引用原话、任务状态和发送条件仍需核对。</div>
         </div>
         <textarea
           className="dns-textarea"
@@ -596,10 +607,9 @@ export function apply(ctx: any): void {
     }
   }
 
-  const styleId = 'dsh-next-suggestion/client'
+  const styleId = SETTINGS_NS + '/client'
   const styles = `
 .dns-bar{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;margin-top:6px;border:1px solid var(--dsw-alias-border-l2, #e5e7eb);border-radius:8px;background:var(--dsw-alias-bg-layer-3, #f7f7f8);font-size:13px;line-height:1.5}
-.dns-bar-auto{opacity:.85}
 .dns-bar-label{flex:none;color:var(--dsw-alias-brand-primary, #2563eb);font-weight:600}
 .dns-bar-text{flex:1;min-width:0;color:var(--dsw-alias-label-primary, #1f2328);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dns-bar-accept{flex:none;appearance:none;height:26px;padding:0 10px;border:0;border-radius:6px;background:var(--dsw-alias-brand-primary, #2563eb);color:#fff;font:inherit;font-size:12px;cursor:pointer}
@@ -612,6 +622,8 @@ export function apply(ctx: any): void {
 .dns-set-copy{flex:1;min-width:0}
 .dns-set-title{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary, #1f2328)}
 .dns-set-desc{margin-top:4px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary, #57606a)}
+.dns-clock{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline;margin:6px 0;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary, #57606a)}
+.dns-clock strong{font-size:13px;color:var(--dsw-alias-label-primary, #1f2328)}
 .dns-set-number{flex:none;display:flex;align-items:center;gap:6px}
 .dns-number{width:84px;height:32px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2, #d1d5db);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary, #1f2328);font:inherit;font-size:13px;text-align:right}
 .dns-number:disabled{opacity:.5}
@@ -620,6 +632,8 @@ export function apply(ctx: any): void {
 .dns-set-row-column{flex-direction:column;align-items:stretch;gap:10px}
 .dns-textarea{width:100%;box-sizing:border-box;min-height:92px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2, #d1d5db);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary, #1f2328);font:inherit;font-size:13px;line-height:1.6;resize:vertical}
 .dns-textarea:disabled{opacity:.5}
+.dns-switch-info{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:8px;text-align:right;font-size:13px;color:var(--dsw-alias-label-primary, #1f2328)}
+.dns-switch-info .dns-set-desc{grid-column:1/-1}
 .dns-switch{flex:none;appearance:none;width:40px;height:22px;border:0;border-radius:11px;background:var(--dsw-alias-border-l2, #d1d5db);position:relative;cursor:pointer;transition:background .15s}
 .dns-switch:disabled{opacity:.5;cursor:default}
 .dns-switch-on{background:var(--dsw-alias-brand-primary, #2563eb)}
@@ -630,7 +644,7 @@ export function apply(ctx: any): void {
   ctx.effect(() => {
     if (document.querySelector(`style[data-plugin-css="${styleId}"]`) !== null) return () => {}
     const tag = document.createElement('style')
-    tag.dataset.plugin = 'dsh-next-suggestion'
+    tag.dataset.plugin = SETTINGS_NS
     tag.dataset.pluginCss = styleId
     tag.textContent = styles
     document.head.appendChild(tag)
@@ -694,16 +708,33 @@ export function apply(ctx: any): void {
     }
   }, 'dsh-next-suggestion: question user activity')
 
-  async function refreshAutoAnswerSettings(): Promise<void> {
+  const clockListeners = new Set<ClockListener>()
+  const subscribeClock: SubscribeClock = listener => {
+    clockListeners.add(listener)
+    void refreshSettings()
+    return () => clockListeners.delete(listener)
+  }
+
+  let requestId = 0
+  async function refreshSettings(): Promise<void> {
+    const id = ++requestId
+    let timing: FollowTiming | null = null
     try {
-      const res = await fetch(SETTINGS_ENDPOINT, { cache: 'no-store' })
+      // 设置面板本身不指定会话。只有唯一输入框存在时才另外显示该会话的期限。
+      const cards = clockListeners.size ? document.querySelectorAll<HTMLElement>(COMPOSER_SELECTOR) : []
+      const sessionId = cards.length === 1 ? cards[0].dataset.composerSession : undefined
+      const res = await fetch(sessionURL(SETTINGS_ENDPOINT, sessionId), {
+        cache: 'no-store', signal: AbortSignal.timeout(SETTINGS_REFRESH_MS),
+      })
       if (!res.ok) return
-      const data = (await res.json()) as {
-        enabled?: unknown
-        autoAnswer?: unknown
-        autoAnswerMinutes?: unknown
-        autoAnswerFallback?: unknown
-        autoAnswerFallbackMinutes?: unknown
+      const data = (await res.json()) as SettingsValue & FollowTiming
+      if (id !== requestId) return
+      const { autoSendSince, deadline, sessionDeadline, now } = data
+      if (data.autoSend && [autoSendSince, deadline, now].every(Number.isFinite) && deadline > autoSendSince) {
+        timing = { autoSendSince, deadline, now }
+        if (sessionId && sessionDeadline !== undefined && Number.isFinite(sessionDeadline) && sessionDeadline > deadline) {
+          timing.sessionDeadline = sessionDeadline
+        }
       }
       const minutes = Number(data.autoAnswerMinutes)
       const fallbackMinutesValue = Number(data.autoAnswerFallbackMinutes)
@@ -717,7 +748,9 @@ export function apply(ctx: any): void {
         ? Math.min(MAX_AUTO_ANSWER_MINUTES, Math.max(MIN_AUTO_ANSWER_MINUTES, Math.round(fallbackMinutesValue)))
         : DEFAULT_AUTO_ANSWER_MINUTES
     } catch {
-      // keep the last known settings when the host route is unreachable
+      // 保留选择框配置。计时数据不可用时明确显示重试状态。
+    } finally {
+      if (id === requestId) for (const listener of clockListeners) listener(timing)
     }
   }
 
@@ -750,7 +783,7 @@ export function apply(ctx: any): void {
       const waitMinutes = hasRecommendedNow
         ? autoAnswerSettings.autoAnswerMinutes
         : autoAnswerSettings.autoAnswerFallbackMinutes
-      if (Date.now() - state.startedAt < waitMinutes * 60_000) continue
+      if (Date.now() - state.startedAt < waitMinutes * MINUTE_MS) continue
       if (frame.dataset.dshAutoAnswered === signature) continue
 
       const latestOptions = visibleOptionButtons(frame)
@@ -779,13 +812,15 @@ export function apply(ctx: any): void {
 
   ctx.effect(() => {
     let alive = true
-    void refreshAutoAnswerSettings()
-    const refreshTimer = window.setInterval(() => { void refreshAutoAnswerSettings() }, AUTO_ANSWER_SETTINGS_REFRESH_MS)
+    void refreshSettings()
+    const refreshTimer = window.setInterval(() => { void refreshSettings() }, SETTINGS_REFRESH_MS)
     const scanTimer = window.setInterval(() => {
       if (alive) scanQuestionFrames()
     }, AUTO_ANSWER_SCAN_MS)
     return () => {
       alive = false
+      requestId++
+      clockListeners.clear()
       window.clearInterval(refreshTimer)
       window.clearInterval(scanTimer)
     }
@@ -822,16 +857,16 @@ export function apply(ctx: any): void {
 
   ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
     name: 'conversation.composer.dock',
-    id: 'dsh-next-suggestion',
+    id: SETTINGS_NS,
     order: 10,
     inject: () => ({ ghost }),
   }, SuggestionBar))
 
   ctx.effect(() => ctx.configForms.whileServed([SETTINGS_NS], () => ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section',
-    id: 'dsh-next-suggestion',
+    id: SETTINGS_NS,
     order: 30,
     label: () => '后续建议',
-    inject: () => ({ hooks: { settings: form }, save }),
+    inject: () => ({ hooks: { settings: form }, save, subscribeClock }),
   }, SettingsSection))), 'dsh-next-suggestion: settings section')
 }

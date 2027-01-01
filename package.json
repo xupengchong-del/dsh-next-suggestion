@@ -1,7 +1,7 @@
 {
   "name": "dsh-next-suggestion",
-  "version": "0.6.13",
-  "description": "Follow-up message suggestion for DeepSeek Harness: auxiliary-model-generated next user message after each turn, inline ghost suggestion (Tab accepts) or bar below, settings section, auto-send within an auto-follow window, and timed auto-answer for confirmation choice cards (recommended option, or first option when none is recommended).",
+  "version": "0.8.0",
+  "description": "Model-reviewed project follow-ups for DeepSeek Harness with session evidence, host-side unattended delivery, editable suggestions and timed choice cards.",
   "author": "xupengchong-del",
   "license": "MIT",
   "repository": {
@@ -21,6 +21,8 @@
   },
   "files": [
     "lib/index.js",
+    "lib/shared.js",
+    "lib/progress.js",
     "lib/client.js",
     "lib/client.js.map",
     "cordis.patch.yml",
@@ -28,7 +30,8 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "check": "node --check lib/index.js"
+    "check": "node --check lib/index.js && node --check lib/progress.js && node --check lib/shared.js",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
@@ -58,6 +61,9 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
