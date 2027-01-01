@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
+import { PROJECT_TABLE, projectSchema } from '../../lib/project.js'
 import { apply } from '../../lib/index.js'
-import { CANCEL_HEADER, PLUGIN_NAME, SETTINGS_PATH, SUGGESTION_PATH, sessionURL } from '../../lib/shared.js'
+import { CANCEL_HEADER, PLUGIN_NAME, SESSION_AUTO_HEADER, SETTINGS_PATH, SUGGESTION_PATH, sessionURL } from '../../lib/shared.js'
 
 export const message = (role, text, kind) => ({
   role, content: [{ type: 'text', text }], ...(kind ? { source: { kind } } : {}),
@@ -11,6 +12,18 @@ export const assistant = text => message('assistant', text, 'model')
 export const automatic = text => message('user', text, PLUGIN_NAME)
 export const progressText = '核实已有工作和最初要求还有哪些差距，接着把剩余的做完。'
 export const plan = (action, text = progressText, goal = 1) => JSON.stringify({ action, message: text, goal })
+export const reviewJSON = (allowAutoSend, reason, keep = '', extra = {}) =>
+  JSON.stringify({ allowAutoSend, reason, keep, ...extra })
+export const approved = reviewJSON(true, '候选与原话及实际结果一致，符合已有授权。')
+export const manual = reviewJSON(false, '用法仍需用户确认。', '', { manualOnly: true })
+export const rejection = (reason, keep) => reviewJSON(false, reason, keep)
+export const alternative = draft => reviewJSON(false, '原稿遗漏了实际使用场景。', '', { alternative: JSON.parse(draft) })
+export const discoveries = (issues, extra = {}) => JSON.stringify({ action: 'insight', issues, ...extra })
+export const choice = (id, message) => JSON.stringify({ action: 'insight', choice: id, message })
+export function pick(draft) {
+  const { goal, evidence, message, project, retain } = JSON.parse(draft)
+  return [discoveries([{ goal, evidence, question: '实际结果是否满足原目标？' }], { project, retain }), choice(1, message)]
+}
 export const request = '项目目标是让用户能导出报表。'
 export const project = [human(request), assistant('已开始核查。')]
 export function tool(result, { id = 'call', name = 'bash', args = { command: 'npm test' }, error = false } = {}) {
@@ -20,7 +33,7 @@ export function tool(result, { id = 'call', name = 'bash', args = { command: 'np
   ]
 }
 
-export function host(t, config = {}) {
+export async function host(t, config = {}, table = new Map(), projects = new Map()) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 })
   const events = new Map()
   const routes = new Map()
@@ -43,7 +56,13 @@ export function host(t, config = {}) {
     sessionProjections: { getProjections: () => ({ values }) },
     agents: { get: id => id === session.id ? agent : undefined },
   }
-  apply({
+  await apply({
+    storageDomain: { open: async () => ({
+      table: key => key === PROJECT_TABLE ?
+        { get: id => projects.get(id), put: (id, value) => projects.set(id, projectSchema.parse(value)) } :
+        { get: id => table.get(id), put: (id, value) => table.set(id, value), delete: id => table.delete(id) },
+      close() {},
+    }) },
     fiber: { isLive: true },
     get: key => services[key],
     inject() {},
@@ -52,29 +71,31 @@ export function host(t, config = {}) {
     effect(register) { const cleanup = register(); if (typeof cleanup === 'function') disposers.push(cleanup) },
     webServer: { register({ path, handler }) { routes.set(path, handler) } },
     llm: {
-      async prepareCall() {
+      async prepareCall({ maxTokens }) {
         return {
           async *stream({ system, messages }) {
-            calls.push({ system, text: messages[0].content[0].text })
+            calls.push({ system, maxTokens, text: messages[0].content[0].text })
             const reply = replies.shift()
             if (reply instanceof Error) throw reply
             if (reply === undefined) throw new Error('未声明的模型调用')
-            yield { type: 'text-delta', index: 0, text: await reply }
-            yield { type: 'finish', reason: { kind: 'stop' } }
+            const answer = await reply
+            yield { type: 'text-delta', index: 0, text: answer.text ?? answer }
+            yield { type: 'finish', reason: { kind: answer.finish ?? 'stop' } }
           },
         }
       },
     },
   }, config)
-  const fire = (type, data = {}) => events.get('session/event')(session, { type, data })
+  const fire = (type, data = {}, seq) => events.get('session/event')(session, { type, data, seq })
   const tick = async ms => { t.mock.timers.tick(ms); await setImmediate() }
   async function turn(messages, ...answers) {
     session.messages = messages
     replies.push(...answers)
     fire('turn/start')
-    fire('turn/end', { reason: { kind: 'completed' } })
+    fire('turn/end', { reason: { kind: 'completed' } }, session.seq === undefined ? undefined : session.seq - 1)
     await tick(500)
   }
+  const owner = { principal: { kind: 'owner' } }
   function requestRoute(path, sessionId, cancelSeq) {
     let result
     const req = { method: 'GET', url: sessionURL(path, sessionId) }
@@ -85,10 +106,16 @@ export function host(t, config = {}) {
     routes.get(path)(req, {
       writeHead(status) { assert.equal(status, cancelSeq === undefined ? 200 : 204) },
       end(body) { if (body) result = JSON.parse(body) },
-    })
+    }, owner)
     return result
   }
-  const route = cancelSeq => requestRoute(SUGGESTION_PATH, session.id, cancelSeq)
+  const route = (cancelSeq, id = session.id) => requestRoute(SUGGESTION_PATH, id, cancelSeq)
+  async function setSessionAuto(mode, id = session.id, peer = owner) {
+    let status
+    const req = { method: 'POST', url: sessionURL(SUGGESTION_PATH, id), headers: { [SESSION_AUTO_HEADER]: mode } }
+    await routes.get(SUGGESTION_PATH)(req, { writeHead(code) { status = code }, end() {} }, peer)
+    return status
+  }
   const settings = sessionId => requestRoute(SETTINGS_PATH, sessionId)
   function update(patch) {
     Object.assign(config, patch)
@@ -100,6 +127,6 @@ export function host(t, config = {}) {
     assert.equal(replies.length, 0, '模型调用次数不足')
     assert.ok(!warnings.some(w => w.includes('未声明的模型调用')), '出现计划外的模型调用')
   })
-  return { turn, route, settings, update, fire, tick, values, calls, sent, agent, config, session, services, warnings, unload,
+  return { turn, route, projects, settings, update, setSessionAuto, fire, tick, values, calls, sent, agent, config, session, services, warnings, unload,
     dispose: () => events.get('session/disposed')(session) }
 }

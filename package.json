@@ -1,6 +1,6 @@
 {
   "name": "dsh-next-suggestion",
-  "version": "0.8.0",
+  "version": "0.12.0",
   "description": "Model-reviewed project follow-ups for DeepSeek Harness with session evidence, host-side unattended delivery, editable suggestions and timed choice cards.",
   "author": "xupengchong-del",
   "license": "MIT",
@@ -23,6 +23,8 @@
     "lib/index.js",
     "lib/shared.js",
     "lib/progress.js",
+    "lib/intent.js",
+    "lib/project.js",
     "lib/client.js",
     "lib/client.js.map",
     "cordis.patch.yml",
@@ -30,7 +32,7 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "check": "node --check lib/index.js && node --check lib/progress.js && node --check lib/shared.js",
+    "check": "node --check lib/index.js && node --check lib/progress.js && node --check lib/intent.js && node --check lib/project.js && node --check lib/shared.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {
@@ -65,11 +67,15 @@
   "devDependencies": {
     "esbuild": "0.28.2"
   },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/schemastery": "^3.18.2",
     "@deepseek-ai/dsh-auxiliary-model": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-llm": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-storage-domain": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-client-ui-slots": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-api-session-controller": "^0.4.0-alpha.1",
     "@deepseek-ai/dsh-client-ui-conversation": "^0.4.0-alpha.1",

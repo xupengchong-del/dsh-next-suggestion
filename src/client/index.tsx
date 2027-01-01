@@ -12,11 +12,14 @@ import { useEffect, useId, useRef, useState } from 'react'
 import {
   PLUGIN_NAME as SETTINGS_NS, SUGGESTION_PATH as ENDPOINT, SETTINGS_PATH as SETTINGS_ENDPOINT, sessionURL,
   CANCEL_HEADER, INSIGHT_KIND, POLL_MS, DEFAULT_AUTO_FOLLOW_HOURS, MIN_AUTO_FOLLOW_HOURS, MAX_AUTO_FOLLOW_HOURS,
+  SESSION_AUTO_HEADER, SESSION_INHERIT, SESSION_OFF,
   DEFAULT_AUTO_ANSWER_MINUTES, MIN_AUTO_ANSWER_MINUTES, MAX_AUTO_ANSWER_MINUTES,
 } from '../../lib/shared.js'
 
 const AUTO_ANSWER_SCAN_MS = 500
 const SETTINGS_REFRESH_MS = 3000
+const SESSION_REQUEST_TIMEOUT_MS = 10_000
+const SESSION_AUTO_CLASS = 'dns-session-auto'
 const MINUTE_MS = 60_000
 const COMPOSER_SELECTOR = '[data-composer-card][data-composer-session]'
 const AUTO_SEND_LABEL = '建议自动发送'
@@ -28,8 +31,11 @@ interface SuggestionSnapshot {
   updatedAt: number
   createdAt: number
   deadline: number
+  now: number
   enabled: boolean
   autoSend: boolean
+  sessionAutoSend: boolean
+  sessionAutoWritable: boolean
   autoFollowHours: number
   autoSendPending: boolean
   kind?: string
@@ -43,8 +49,11 @@ const EMPTY_SNAPSHOT: SuggestionSnapshot = {
   updatedAt: 0,
   createdAt: 0,
   deadline: 0,
+  now: 0,
   enabled: true,
   autoSend: false,
+  sessionAutoSend: false,
+  sessionAutoWritable: false,
   autoFollowHours: DEFAULT_AUTO_FOLLOW_HOURS,
   autoSendPending: false,
 }
@@ -81,8 +90,12 @@ interface GhostController {
   set(sessionId: string, text: string | null): void
 }
 
-interface SuggestionBarProps {
+interface SessionProps {
   sessionId: string
+  feeds: ReturnType<typeof createSessionFeeds>
+}
+
+interface SuggestionBarProps extends SessionProps {
   inputActions?: InputActionsLike
   useInput?: <T>(selector: (state: InputSnapshotLike | undefined) => T) => T
   ghost?: GhostController
@@ -101,8 +114,116 @@ function GhostPlaceholder({ matched }: { matched?: { text?: string } }) {
   return <span className="dns-ghost" data-next-suggestion-ghost="">{text}</span>
 }
 
-function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionBarProps) {
-  const [snapshot, setSnapshot] = useState<SuggestionSnapshot>(EMPTY_SNAPSHOT)
+type FeedState = { id: string; snapshot: SuggestionSnapshot; saving?: boolean; error?: string }
+type FeedListener = (state: FeedState) => void
+
+// 输入框开关和下方建议共用一次轮询。保存期间作废旧 GET，避免旧响应覆盖刚保存的选择。
+function createSessionFeeds() {
+  const sessions = new Map<string, ReturnType<typeof open>>()
+  function open(id: string) {
+    const url = sessionURL(ENDPOINT, id)
+    const listeners = new Set<FeedListener>()
+    let state: FeedState = { id, snapshot: EMPTY_SNAPSHOT }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let revision = 0
+    function publish(update: Partial<FeedState>) {
+      state = { ...state, ...update }
+      for (const notify of listeners) notify(state)
+    }
+    function release() {
+      if (listeners.size || state.saving) return
+      revision++
+      clearTimeout(timer)
+      sessions.delete(id)
+    }
+    async function refresh() {
+      const ticket = ++revision
+      try {
+        const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS) })
+        if (!response.ok) throw new Error('read failed')
+        const snapshot = await response.json() as SuggestionSnapshot
+        if (ticket === revision) publish({ snapshot })
+      } catch {
+        if (ticket === revision) publish({ snapshot: { ...state.snapshot, sessionAutoWritable: false } })
+      } finally {
+        if (ticket === revision && listeners.size) timer = setTimeout(refresh, POLL_MS)
+      }
+    }
+    async function setAutoSend(checked: boolean) {
+      if (state.saving || !state.snapshot.sessionAutoWritable) return
+      revision++
+      clearTimeout(timer)
+      publish({ saving: true, error: undefined })
+      try {
+        const response = await fetch(url, {
+          method: 'POST', keepalive: true, signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS),
+          headers: { [SESSION_AUTO_HEADER]: checked ? SESSION_INHERIT : SESSION_OFF },
+        })
+        if (!response.ok) throw new Error('write failed')
+        publish({ snapshot: { ...state.snapshot, sessionAutoSend: checked, autoSendPending: false } })
+      } catch {
+        publish({ error: '未能确认保存，请重试' })
+      } finally {
+        publish({ saving: false })
+        if (listeners.size) void refresh()
+        else release()
+      }
+    }
+    function subscribe(listener: FeedListener) {
+      listeners.add(listener)
+      listener(state)
+      if (listeners.size === 1 && !state.saving) void refresh()
+      return () => {
+        listeners.delete(listener)
+        release()
+      }
+    }
+    return { subscribe, setAutoSend }
+  }
+  return {
+    subscribe(id: string, listener: FeedListener) {
+      const feed = sessions.get(id) ?? open(id)
+      sessions.set(id, feed)
+      return feed.subscribe(listener)
+    },
+    setAutoSend(id: string, checked: boolean) {
+      return sessions.get(id)?.setAutoSend(checked)
+    },
+  }
+}
+
+function useSessionFeed({ feeds, sessionId }: SessionProps): FeedState {
+  const [state, setState] = useState<FeedState>()
+  useEffect(() => feeds.subscribe(sessionId, setState), [feeds, sessionId])
+  return state?.id === sessionId ? state : { id: sessionId, snapshot: EMPTY_SNAPSHOT }
+}
+
+function SessionAutoSend(props: SessionProps) {
+  const { snapshot, saving, error } = useSessionFeed(props)
+  const globalOn = snapshot.enabled && snapshot.autoSend
+  const expired = snapshot.deadline > 0 && snapshot.now >= snapshot.deadline
+  const title = !globalOn ? '请先在后续建议设置中启用自动发送'
+    : !snapshot.sessionAutoWritable ? '当前无法更改此会话的设置'
+    : snapshot.sessionAutoSend ? '取消勾选后，仅此会话停止自动发送'
+    : '重新勾选后，此会话跟随插件设置，不补发旧建议'
+  return (
+    <label className={SESSION_AUTO_CLASS} title={title}>
+      <input
+        type="checkbox"
+        checked={globalOn && snapshot.sessionAutoSend === true}
+        disabled={!globalOn || !snapshot.sessionAutoWritable || saving}
+        aria-label="此会话自动发送"
+        aria-busy={saving}
+        onChange={event => { void props.feeds.setAutoSend(props.sessionId, event.target.checked) }}
+      />
+      自动发送{expired && snapshot.sessionAutoSend && '（已到期）'}
+      {error && <span role="alert">{error}</span>}
+    </label>
+  )
+}
+
+function SuggestionBar({ sessionId, feeds, inputActions, useInput, ghost }: SuggestionBarProps) {
+  const { snapshot } = useSessionFeed({ feeds, sessionId })
   const [dismissedSeq, setDismissedSeq] = useState(-1)
   const [cancelError, setCancelError] = useState(false)
 
@@ -119,36 +240,9 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
   useEffect(() => {
     currentSession.current = sessionId
     setOwner(sessionId)
-    setSnapshot(EMPTY_SNAPSHOT)
     setDismissedSeq(-1)
     setCancelError(false)
     cancelled.current = -1
-  }, [sessionId])
-
-  // Poll the host route for the latest snapshot.
-  useEffect(() => {
-    let alive = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    async function refresh() {
-      try {
-        const res = await fetch(sessionURL(ENDPOINT, sessionId), { cache: 'no-store' })
-        if (res.ok) {
-          const data = (await res.json()) as SuggestionSnapshot
-          if (alive) setSnapshot(data)
-        }
-      } catch {
-        // host route unreachable: keep the previous snapshot and retry on the next tick
-      } finally {
-        if (alive) timer = setTimeout(refresh, POLL_MS)
-      }
-    }
-
-    refresh()
-    return () => {
-      alive = false
-      if (timer !== undefined) clearTimeout(timer)
-    }
   }, [sessionId])
 
   const enabled = owner === sessionId && snapshot.enabled
@@ -197,6 +291,7 @@ function SuggestionBar({ sessionId, inputActions, useInput, ghost }: SuggestionB
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
       const active = document.activeElement
+      if (active?.closest('.' + SESSION_AUTO_CLASS)) return
       const card = active instanceof Element ? active.closest(COMPOSER_SELECTOR) : null
       if (!(card instanceof HTMLElement) || card.dataset.composerSession !== sessionId) return
       if (event.key === 'Tab' && !event.shiftKey) {
@@ -470,7 +565,7 @@ function SettingsSection({ useSettings, save, subscribeClock }: SettingsSectionP
       <SettingsRow
         title={AUTO_SEND_LABEL}
         switchHint={autoSend ? '关掉再打开后重置计时' : '打开后重置计时'}
-        description="开启后由运行中的 dsh 宿主在每个符合条件的会话中自动续发，切换页面后仍会继续。不会改写草稿或发送附件。页面检测到正在编辑时会尝试取消本次续发。"
+        description="开启后宿主可在后台自动续发。可在发送框旁取消勾选「自动发送」，只关闭当前会话。不会改写草稿或发送附件。页面检测到正在编辑时会尝试取消本次续发。"
         checked={autoSend}
         disabled={disabled}
         onChange={(next) => { void commit('autoSend', next, '已保存') }}
@@ -617,6 +712,10 @@ export function apply(ctx: any): void {
 .dns-hint{display:flex;justify-content:flex-end;padding:0 6px 2px;pointer-events:none;user-select:none}
 .dns-hint-text{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-caption, #8b929a)}
 .dns-ghost{font:inherit;color:inherit}
+.${SESSION_AUTO_CLASS}{display:inline-flex;align-items:center;gap:5px;min-height:24px;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary, #57606a);cursor:pointer}
+.${SESSION_AUTO_CLASS} input{appearance:auto;width:14px;height:14px;margin:0;accent-color:var(--dsw-alias-brand-primary, #2563eb);cursor:inherit}
+.${SESSION_AUTO_CLASS}:has(:disabled){cursor:default;opacity:.65}
+.${SESSION_AUTO_CLASS} [role=alert]{color:var(--dsw-alias-label-danger, #ba2525);white-space:normal}
 .dns-set{display:flex;flex-direction:column;gap:16px;padding:4px 2px}
 .dns-set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid var(--dsw-alias-border-l2, #e5e7eb)}
 .dns-set-copy{flex:1;min-width:0}
@@ -855,11 +954,19 @@ export function apply(ctx: any): void {
     ghosts.clear()
   }, 'dsh-next-suggestion: inline ghosts')
 
+  const feeds = createSessionFeeds()
+  ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+    name: 'conversation.input.right',
+    id: SETTINGS_NS,
+    order: 10,
+    inject: () => ({ feeds }),
+  }, SessionAutoSend))
+
   ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
     name: 'conversation.composer.dock',
     id: SETTINGS_NS,
     order: 10,
-    inject: () => ({ ghost }),
+    inject: () => ({ ghost, feeds }),
   }, SuggestionBar))
 
   ctx.effect(() => ctx.configForms.whileServed([SETTINGS_NS], () => ctx.slots.inject('settings.section', () => ctx.slots.register({
