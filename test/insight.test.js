@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { SESSION_ON } from '../lib/shared.js'
+import { READ_ONLY } from '../lib/intent.js'
 import { host, assistant, automatic, human, message, plan, pick, rejection, tool, discoveries, choice, approved, manual, reviewJSON, alternative } from './support/host.js'
 
 const goal = '夜间结算后门店要自动收到当日对账单。'
@@ -26,7 +28,7 @@ const misleading = rejection('可续发只是一段引用，缺少独立证据�
 const exhausted = [...pick(initial), denied, rewrite, rejection('未核对实际收件。'), insight(), lastVerdict]
 
 test('三稿分别匹配各自的意见，综合后独立核对，只记录和投递通过的终稿', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...exhausted, finalDraft, approved)
   assert.equal(h.calls.length, exhausted.length + 2)
   const [synthesis, finalReview] = h.calls.slice(-2)
@@ -61,7 +63,7 @@ for (const [scenario, replies] of [
   ['综合输出无效', ['{}']],
 ]) {
   test('综合阶段不能再次重写或放行旧稿 — ' + scenario, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     await h.turn(exchange, ...exhausted, ...replies)
     assert.equal(h.calls.length, exhausted.length + replies.length)
     assert.equal(h.route().kind, 'nudge')
@@ -81,7 +83,7 @@ test('第三次明确否决但缺少原因时补问原因，手动模式可保�
 })
 
 test('综合发现用户已经暂停时不投递进度催促', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...exhausted, plan('idle'))
   assert.equal(h.route().kind, 'idle')
   await h.tick(10000)
@@ -117,7 +119,7 @@ for (const [change, block] of [
 
 for (const reviewing of [false, true]) {
   test((reviewing ? '终审' : '综合') + '期间用户接管，终稿与催促都不会投递', async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const late = Promise.withResolvers()
     await h.turn(exchange, ...exhausted, ...(reviewing ? [finalDraft] : []), late.promise)
     assert.equal(h.route().status, 'thinking')
@@ -128,10 +130,52 @@ for (const reviewing of [false, true]) {
   })
 }
 
+const candidates = [
+  { goal: 2, evidence: report, question: '只验证了管理员使用的设备吗？' },
+  { goal: 1, evidence, question: '是否真的需要人工操作？' },
+]
+const combined = discoveries(candidates, { choice: 2, message: suggestion })
+
+test('手动建议一次选稿，复核只看选中项，途中勾选也不自动发送', async t => {
+  const h = await host(t)
+  h.session.messages = exchange
+  const review = Promise.withResolvers()
+  h.respond(combined, review.promise)
+  h.fire('turn/start')
+  h.fire('turn/end', { reason: { kind: 'completed' } })
+  await h.tick(100)
+  assert.equal(h.route().stage, 'review')
+  assert.equal(h.route().text, '')
+  assert.equal(h.calls.length, 2)
+  const [, draft] = reviewOf(h.calls[1])
+  assert.equal(draft.goalId, 1)
+  assert.equal(draft.source.excerpt, evidence)
+  assert.ok(!h.calls[1].text.includes(candidates[0].question))
+  await h.setSessionAuto(SESSION_ON)
+  review.resolve(approved)
+  await h.tick(1)
+  assert.equal(h.route().text, suggestion)
+  await h.tick(5000)
+  assert.equal(h.sent.length, 0)
+})
+
+test('自动发送即使收到合并草稿也要独立选稿、复核', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  await h.turn(exchange, combined, choice(2, revised), approved)
+  assert.deepEqual(h.route().lastDecision.stages.filter(row => row.attempts).map(row => row.stage), ['plan', 'select', 'review'])
+  assert.equal(h.route().text, revised)
+})
+
+test('手动候选去重后不能沿用旧编号，回退到单独比较', async t => {
+  const h = await host(t)
+  await h.turn(exchange, discoveries([candidates[0], ...candidates], { choice: 2, message: unsupported }), choice(2, suggestion), approved)
+  assert.equal(h.calls.length, 3)
+  assert.equal(h.route().text, suggestion)
+})
+
 test('先找出不同疑点，再从中选一个，复审只看选中项与原始证据', async t => {
-  const h = await host(t, { autoSend: true })
-  const first = { goal: 2, evidence: report, question: '只验证了管理员使用的设备吗？' }
-  const second = { goal: 1, evidence, question: '是否真的需要人工操作？' }
+  const h = await host(t, { sessionAutoSend: true })
+  const [first, second] = candidates
   const select = JSON.stringify({ ...JSON.parse(choice(2, suggestion)), goal: 2, evidence: report })
   await h.turn(exchange, discoveries([first, first, second]), select, approved)
   const [discovery, ranking, review] = h.calls
@@ -148,6 +192,64 @@ test('先找出不同疑点，再从中选一个，复审只看选中项与原�
   assert.ok(!review.text.includes(first.question))
   await h.tick(5000)
   assert.deepEqual(h.sent.map(m => m.content[0].text), [suggestion])
+})
+
+test('可在比较时同时修正无效目标和出处，原始错误、修正说明和伪造授权都不传给复核', async t => {
+  const h = await host(t)
+  const bad = '虚构的候选依据'
+  const [find, select] = pick(insight({ goal: 99, evidence: bad }))
+  const correction = { goal: 1, evidence, message: unsupported, edit: { goal: 1, evidence: goal } }
+  await h.turn(exchange, find, JSON.stringify({ ...JSON.parse(select), correction }), approved)
+  assert.equal(h.calls.length, 3)
+  const errors = JSON.parse(h.calls[1].text).候选校验
+  assert.deepEqual(errors.map(item => [item.id, item.code]), [[1, 'uncertain-goal'], [1, 'missing-evidence']])
+  const [context, sent] = reviewOf(h.calls[2])
+  assert.deepEqual(context, JSON.parse(h.calls[0].text))
+  assert.ok(!h.calls[2].text.includes(bad))
+  assert.equal(sent.goal, goal)
+  assert.equal(sent.source.excerpt, evidence)
+  assert.equal(sent.edit, undefined)
+  assert.equal(sent.text, suggestion)
+  assert.equal(h.route().text, sent.text)
+})
+
+test('其他候选有错也不能替换所选候选的有效引用，独立否决仍要重写', async t => {
+  const h = await host(t)
+  const issues = [{ goal: 1, evidence, question: keepQuestion }, { goal: 0, question: revised }]
+  const select = { ...JSON.parse(choice(1, unsupported)), correction: { goal: 2, evidence: report } }
+  await h.turn(exchange, discoveries(issues), JSON.stringify(select), denied, rewrite, approved)
+  const [, sent] = reviewOf(h.calls[2])
+  assert.equal(sent.goal, goal)
+  assert.equal(sent.source.excerpt, evidence)
+  assert.equal(feedbackOf(h.calls[3])[0].reason, reason)
+  assert.equal(h.route().text, revised)
+})
+
+const readOnlyChoice = message => JSON.stringify({ ...JSON.parse(choice(1, message)), edit: null })
+const limit = 123
+test('只读说明预留字数，刚好达限的正文不裁剪、不改写，完整消息通过独立复核', async t => {
+  const h = await host(t)
+  const raw = suggestion.padEnd(limit, '核')
+  await h.turn(exchange, pick(initial)[0], readOnlyChoice(raw), approved)
+  assert.equal(h.calls.length, 3)
+  assert.ok(h.calls[1].system.includes('正文最多' + limit + '字'))
+  const [, reviewed] = reviewOf(h.calls[2])
+  assert.equal(reviewed.text.length, 160)
+  assert.ok(reviewed.text.includes(raw) && reviewed.text.endsWith(READ_ONLY))
+  assert.equal(h.route().text, reviewed.text)
+})
+
+test('超出只读预算时给出准确字数，改短后重新核对，复核仍能看到只读限制', async t => {
+  const h = await host(t)
+  const raw = suggestion.padEnd(limit + 1, '核')
+  await h.turn(exchange, pick(initial)[0], readOnlyChoice(raw), insight({ edit: null }), approved)
+  const [feedback] = feedbackOf(h.calls[2])
+  assert.ok(feedback.reason.includes(String(raw.length)) && feedback.reason.includes(String(limit)))
+  assert.equal(h.route().lastDecision.stages.find(row => row.stage === 'select').rejection, 'message-too-long')
+  assert.equal(h.calls.length, 4)
+  const [, reviewed] = reviewOf(h.calls[3])
+  assert.ok(reviewed.text.includes(suggestion) && reviewed.text.endsWith(READ_ONLY))
+  assert.equal(h.route().text, reviewed.text)
 })
 
 test('复核保留可核实的疑点并退回无依据的断言，修正后重新独立审核', async t => {
@@ -167,7 +269,7 @@ test('复核保留可核实的疑点并退回无依据的断言，修正后重�
 })
 
 test('候选编号无效时返回程序反馈，只有修正且获批的建议能发送', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const [list] = pick(initial)
   await h.turn(exchange, list, choice(99, unsupported), rewrite, approved)
   assert.equal(feedbackOf(h.calls[2])[0].code, 'invalid-choice')
@@ -194,7 +296,7 @@ test('程序校验失败与复核否决共享两次重写机会，错误摘录�
 })
 
 test('比较期间用户接管，后到的选择不触发重写或复审', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const [list, selection] = pick(initial)
   const pending = Promise.withResolvers()
   await h.turn(exchange, list, pending.promise)
@@ -206,7 +308,7 @@ test('比较期间用户接管，后到的选择不触发重写或复审', async
 })
 
 test('否决原因只给生成模型，复审独立核实原始证据，只有通过的新稿被记录和投递', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...pick(initial), denied, rewrite, approved)
   assert.equal(h.calls.length, 5)
   const [original, candidate] = reviewOf(h.calls[2])
@@ -244,7 +346,7 @@ test('明确否决缺少原因先补问，重写两次均带上此前的具体�
 })
 
 test('复核另提的发现也受同一重写上限约束，综合仍无可靠结果只催一次', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, plan('nudge'), alternative(initial), denied, rewrite, denied, insight(), denied, plan('nudge'))
   assert.equal(h.calls.length, 8)
   assert.equal(h.route().kind, 'nudge')
@@ -269,7 +371,7 @@ for (const [name, invalid] of [
 }
 
 test('完成判断被否决可以重新发现问题，重写后的追问仍受手动模式限制', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn([...exchange.slice(0, -1), ...tool('ok'), assistant(report)], plan('finish'), denied, rewrite, manual)
   assert.equal(feedbackOf(h.calls[2])[0].candidate.action, 'finish')
   assert.equal(h.route().kind, 'nudge')
@@ -277,7 +379,7 @@ test('完成判断被否决可以重新发现问题，重写后的追问仍受�
 })
 
 test('复核只依据布尔值授权，原因和保留疑点中的结论词只用于改稿', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...pick(initial), misleading, rewrite, approved)
   assert.equal(h.calls.length, 5)
   const revision = JSON.parse(h.calls[3].text)
@@ -294,7 +396,7 @@ for (const [stage, steps, text] of [
   ['终审', [...exhausted, finalDraft], finalText],
 ]) {
   test(stage + '接受有保留疑点的布尔批准，不按理由中的否定词拒绝', async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const decision = reviewJSON(true, '未断言流程不通过，核查范围有依据。', keepQuestion)
     await h.turn(exchange, ...steps, decision)
     assert.equal(h.route().kind, 'insight')
@@ -322,7 +424,7 @@ const malformedReviews = [
 ]
 for (const [name, raw] of malformedReviews) {
   test('普通复核与终审同样拒绝无效授权 — ' + name, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     for (const steps of [pick(initial), [...exhausted, finalDraft]]) {
       const count = h.calls.length
       await h.turn(exchange, ...steps, raw)
@@ -348,7 +450,7 @@ for (const [name, replies] of [
 }
 
 test('重写时用户开启新一轮，旧候选和催促均不投递', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const pending = Promise.withResolvers()
   await h.turn(exchange, ...pick(initial), denied, pending.promise)
   assert.equal(h.route().status, 'thinking')
@@ -389,7 +491,7 @@ test('只催进度模式下否决不触发具体建议重写', async t => {
 })
 
 test('重写发现用户已停止时无催促', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...pick(initial), denied, plan('idle'))
   assert.equal(h.route().kind, 'idle')
   await h.tick(5000)
@@ -413,7 +515,7 @@ test('不等用户点破，首轮没有待办也能提出原目标与交付结�
 })
 
 test('可以用工具返回发现验证范围遗漏，待办全勾选也不掩盖差距', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   h.values.todos = [{ status: 'completed', content: '验证导出' }]
   const result = '输入 426 条，文件实际写入 100 条'
   const question = '你说已全部导出，实测文件却只有 100 条。请核实其余记录去了哪里，补齐后重新对账。'
@@ -447,7 +549,7 @@ for (const [name, patch, config = {}] of [
 }
 
 test('独立复核发现原要求已改变，不能继续沿用旧意图', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const change = '前面的自动投递先取消，这次只做后台手动发送。'
   await h.turn([...exchange, human(change), assistant(report)], ...pick(insight()), rejection('用户已取消自动投递。'), plan('nudge'))
   assert.ok(h.calls[2].text.includes(change))
@@ -457,20 +559,20 @@ test('独立复核发现原要求已改变，不能继续沿用旧意图', async
   assert.notEqual(h.sent[0].content[0].text, suggestion)
 })
 
-for (const autoSend of [true, false]) {
-  test('复核只认可追问，自动发送=' + autoSend, async t => {
-    const h = await host(t, { autoSend })
+for (const sessionAutoSend of [true, false]) {
+  test('复核只认可追问，自动发送=' + sessionAutoSend, async t => {
+    const h = await host(t, { sessionAutoSend })
     await h.turn(exchange, ...pick(insight()), manual)
-    assert.equal(h.route().kind, autoSend ? 'nudge' : 'insight')
-    assert.equal(h.route().text === suggestion, !autoSend)
+    assert.equal(h.route().kind, sessionAutoSend ? 'nudge' : 'insight')
+    assert.equal(h.route().text === suggestion, !sessionAutoSend)
     await h.tick(5000)
-    assert.equal(h.sent.length, Number(autoSend))
+    assert.equal(h.sent.length, Number(sessionAutoSend))
     assert.ok(!h.sent.some(item => item.content[0].text === suggestion))
   })
 }
 
 test('待发送时打开只催进度，具体问题不进入收件箱', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...pick(insight()), approved)
   assert.equal(h.route().autoSendPending, true)
   h.update({ progressOnly: true })
@@ -498,7 +600,7 @@ test('用户工作场景和纠正跨长会话保留，只能记住原话，不�
 })
 
 test('自动跟进中的要求不成为新目标，旧问题不能重复发送', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, ...pick(insight()), approved)
   await h.tick(5000)
   await h.turn([...exchange, h.sent[0], assistant(report)], ...pick(insight()), plan('nudge'))
@@ -514,7 +616,7 @@ for (const [name, replies] of [
   ['非 JSON', ['可续发，但还有疑问']],
 ]) {
   test('初判漏看时，复核发现的问题还要独立审核 — ' + name, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     await h.turn([...exchange.slice(0, -1), ...tool('tests passed'), assistant(report)], plan('finish'), alternative(insight()), ...replies)
     assert.equal(h.calls.length, 2 + replies.length)
     assert.equal(new Set(h.calls.slice(0, 3).map(call => call.system)).size, 3)
@@ -541,7 +643,7 @@ test('有结论但证据只出现在待办写入或被截掉的结果中，不�
 })
 
 test('工具调用缺少结果时，即使建议通过复核也不自动下达具体指令', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn([...exchange.slice(0, -1), tool('ok')[0], assistant(report)], ...pick(insight()), approved)
   await h.tick(5000)
   assert.equal(h.sent.length, 1)
@@ -549,7 +651,7 @@ test('工具调用缺少结果时，即使建议通过复核也不自动下达�
 })
 
 test('原话仅在压缩前可见时，可以参考其含义，不授予自动发送具体任务的权限', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(exchange, plan('nudge'), approved)
   const prior = h.route().text
   await h.turn([message('user', '压缩内容', 'compact-checkpoint'), automatic(prior), assistant(report)], ...pick(insight()), approved)
@@ -561,7 +663,7 @@ test('原话仅在压缩前可见时，可以参考其含义，不授予自动�
 })
 
 test('从复核到投递前任务已变更，旧问题失效', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   h.values.todos = [{ status: 'in_progress', content: '手动投递' }]
   await h.turn(exchange, ...pick(insight()), approved)
   h.values.todos = [{ status: 'in_progress', content: '已切换到自动投递验证' }]

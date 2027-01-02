@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { SESSION_OFF, SESSION_ON } from '../lib/shared.js'
 import { host, human, message, project, assistant, plan, approved, progressText, pick, tool } from './support/host.js'
 
 const current = [...project, human('继续核对'), assistant('主任务已完成。')]
@@ -16,9 +17,9 @@ const notice = (text = report, stopReason = 'completed') => ({
 const context = call => JSON.parse(call.text.split('\n待审内容\n')[0])
 const select = pick(JSON.stringify({ action: 'insight', message: suggestion, evidence: report, goal: 1 }))
 
-for (const autoSend of [true, false]) {
-  test('主任务空闲且整棵子任务树完成后才生成和复核，自动发送 ' + autoSend, async t => {
-    const h = await host(t, { autoSend })
+for (const sessionAutoSend of [true, false]) {
+  test('主任务空闲且整棵子任务树完成后才生成和复核，自动发送 ' + sessionAutoSend, async t => {
+    const h = await host(t, { sessionAutoSend })
     const idle = Promise.withResolvers()
     const tree = Promise.withResolvers()
     let joined = 0
@@ -33,14 +34,17 @@ for (const autoSend of [true, false]) {
     h.emit('subagent/start', nested)
     await h.turn(current, ...select, approved)
     assert.equal(h.calls.length, 0)
+    assert.equal(h.route().stage, 'waiting-main')
     assert.equal(joined, 0)
     idle.resolve()
     await h.tick(0)
     assert.equal(joined, 1)
+    assert.equal(h.route().stage, 'waiting-children')
     end(h, nested, '上游读取超时', 'error')
     end(h)
     await h.tick(10000)
     assert.equal(h.calls.length, 0)
+    assert.equal(h.route().now - h.route().followupStartedAt, 10500)
     tree.resolve(true)
     await h.tick(0)
     assert.equal(h.calls.length, 3)
@@ -55,20 +59,24 @@ for (const autoSend of [true, false]) {
       assert.ok(!JSON.stringify(input.用户原话).includes(report))
     }
     assert.equal(h.route().text, suggestion)
+    assert.equal(h.route().stage, undefined)
     await h.tick(4500)
-    assert.equal(h.sent.length, autoSend ? 1 : 0)
-    if (autoSend) assert.equal(h.sent[0].content[0].text, suggestion)
+    assert.equal(h.sent.length, sessionAutoSend ? 1 : 0)
+    if (sessionAutoSend) assert.equal(h.sent[0].content[0].text, suggestion)
   })
 }
 
 test('生成期间收到新结果会取消旧请求，以新结果重算且只投递一次', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const old = Promise.withResolvers()
   await h.turn(current, old.promise, ...select, approved)
   assert.equal(h.calls.length, 1)
+  const start = h.route().followupStartedAt
   h.emit('subagent/start', child)
   await h.tick(3000)
   assert.equal(h.calls.length, 1)
+  assert.equal(h.route().stage, 'waiting-children')
+  assert.equal(h.route().followupStartedAt, start)
   end(h)
   await h.tick(500)
   old.resolve(draft)
@@ -78,7 +86,7 @@ test('生成期间收到新结果会取消旧请求，以新结果重算且只�
 })
 
 test('待发期间子任务更新撤销旧稿，不将旧稿记为已发，也不重复计算轮次', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(current, draft, approved, ...select, approved)
   const seq = h.route().seq
   end(h)
@@ -96,7 +104,7 @@ test('待发期间子任务更新撤销旧稿，不将旧稿记为已发，也�
 })
 
 test('发前再次等待，新通知已进入主会话队列时让主会话先处理', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const pending = Promise.withResolvers()
   let joins = 0
   h.services.subagents = { waitForTreeWork: async () => ++joins === 1 ? false : pending.promise }
@@ -123,7 +131,7 @@ test('子任务通知进入证据且不会被当作用户要求，失败的任�
 })
 
 test('其他根会话的结果不触发重算，手动取消后新结果不能恢复投递', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(current, draft, approved)
   const seq = h.route().seq
   end(h, { ...child, parentSessionId: 'other' })
@@ -136,7 +144,7 @@ test('其他根会话的结果不触发重算，手动取消后新结果不能�
 })
 
 test('通知单独唤醒主会话时只继承目标，压缩后仍有子任务报告和主会话新答复', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const events = []
   const append = (type, data, surfaceOp) => {
     events.push({ type, data, surfaceOp, seq: events.length })
@@ -175,7 +183,7 @@ test('通知单独唤醒主会话时只继承目标，压缩后仍有子任务�
 })
 
 test('用户中止后，即使收到子任务通知也不能继承已停止的工作', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const event = notice()
   const entries = [
     ['turn/start', { turn: 1 }], ['user/message', project[0]], ['assistant/message', project[1]],
@@ -191,10 +199,10 @@ test('用户中止后，即使收到子任务通知也不能继承已停止的�
 })
 
 test('关闭自动发送再开启，子代理结束也不补发或重算旧稿', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   await h.turn(current, draft, approved)
-  h.update({ autoSend: false })
-  h.update({ autoSend: true })
+  await h.setSessionAuto(SESSION_OFF)
+  await h.setSessionAuto(SESSION_ON)
   end(h)
   await h.tick(10000)
   assert.equal(h.calls.length, 2)
@@ -221,7 +229,7 @@ test('仅从子任务收到的内容可以核查，但不能作为工具成功�
 })
 
 test('在复核阶段收到结果时，放弃旧复核且子任务新信息进入每个重写请求', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const done = Promise.withResolvers()
   const bad = JSON.stringify({ action: 'insight', message: suggestion, goal: 1, evidence: '错误引用' })
   await h.turn(current, draft, done.promise, ...pick(bad), JSON.stringify({
@@ -238,7 +246,7 @@ test('在复核阶段收到结果时，放弃旧复核且子任务新信息进�
 })
 
 test('发送前才等到新任务，旧稿不会送出，重新读取主会话结果并复核', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   let count = 0
   h.services.subagents = { waitForTreeWork: async () => {
     if (++count !== 2) return false
@@ -256,7 +264,7 @@ test('发送前才等到新任务，旧稿不会送出，重新读取主会话�
 })
 
 test('等待子任务时范围切换，丢弃旧结果且不会阻塞新任务', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   h.emit('subagent/start', child)
   await h.turn(current)
   h.fire('workspace-root/change')
@@ -269,7 +277,7 @@ test('等待子任务时范围切换，丢弃旧结果且不会阻塞新任务',
 })
 
 test('子代理等待服务报错时明确失败，不得绕过等待生成或投递', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   h.services.subagents = { waitForTreeWork: async () => { throw new Error('无法确认子任务状态') } }
   await h.turn(current)
   await h.tick(5000)

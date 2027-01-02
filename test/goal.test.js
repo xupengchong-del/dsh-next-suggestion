@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SESSION_OFF } from '../lib/shared.js'
-import { COMPLETION_QUESTION } from '../lib/intent.js'
+import { COMPLETION_QUESTION, READ_ONLY, isGenerated, taskProgress } from '../lib/intent.js'
 import { assistant, automatic, host, human, message, plan, pick, tool, approved, manual, rejection } from './support/host.js'
 
 const request = '导出全部订单，逐笔核对金额。'
@@ -76,8 +76,270 @@ function closeGoal(log, goal = complete, output = evidence, afterCreate) {
   log.end('已全部完成。')
 }
 
+const gapRequest = '查看这个项目的要求，看这个项目还有什么缺口'
+const auditRequest = gapRequest + '。这次只列清单，不动代码。'
+const readGoal = { ...complete, objective: '只读核对项目要求与实际交付' }
+const edit = { goal: 1, evidence: '开发完整的导出功能' }
+const withEdit = JSON.stringify({ goals: [1], edit })
+const gap = JSON.stringify({ action: 'gap' })
+
+const resume = '接着做刚讨论的那项工作。'
+const continuation = { goals: [], continuation: 1, edit: null }
+const readOnlyChoice = JSON.stringify({ ...JSON.parse(insight[1]), edit: null })
+function afterShortRequest(h, { author = resume, create = true, later } = {}) {
+  const log = timeline(h)
+  log.begin(human(author))
+  if (create) log.change('create', active)
+  log.change('complete', complete)
+  log.end('已实现。')
+  log.begin(later ? human(later) : automatic('请核对进展。'))
+  log.compact()
+  log.result('bash', evidence)
+  log.end('导出检查已结束。')
+  return log
+}
+
+test('新目标只留下指代性原话时，保留同一范围的工具疑点，独立复核只读全文，不把指代存成目标', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h)
+  await log.generate(JSON.stringify(continuation), insight[0], readOnlyChoice, approved)
+  const [intent, planCall, select, review] = h.calls
+  assert.equal(h.calls.length, 4)
+  assert.deepEqual(Object.keys(context(intent)), ['用户原话'])
+  assert.equal(context(intent).用户原话[0].text, resume)
+  for (const call of [planCall, select, review]) {
+    const data = context(call)
+    assert.equal(data.已结束目标参考, objective)
+    assert.equal(data.独立识别的项目目标.continuation, 1)
+    assert.equal(data.独立识别的项目目标.editGoal, null)
+    assert.deepEqual(data.独立识别的项目目标.goals, [])
+  }
+  const candidate = JSON.parse(review.text.split('\n待审内容\n')[1])
+  assert.equal(candidate.source.excerpt, evidence)
+  assert.equal(candidate.goal, resume)
+  assert.ok(candidate.text.includes(follow) && candidate.text.endsWith(READ_ONLY))
+  assert.deepEqual(h.projects.get(h.session.id).goals, [])
+  await h.tick(delay)
+  assert.deepEqual(h.sent.map(row => row.content[0].text), [candidate.text])
+})
+
+for (const [label, fields, options] of [
+  ['没有指代', { continuation: undefined }],
+  ['编号越界', { continuation: 2 }],
+  ['分类同时声称授权', { edit: { goal: 1, evidence: resume } }],
+  ['还有限制', { limits: [1] }],
+  ['没有同轮创建事件', {}, { create: false }],
+  ['结案后用户另有输入', {}, { later: '先别改。' }],
+]) {
+  test('空目标不会进入无解的引用改写或扩展到全项目：' + label, async t => {
+    const h = await host(t, { sessionAutoSend: true })
+    const log = afterShortRequest(h, options)
+    await log.generate(JSON.stringify({ ...continuation, ...fields }), insight[0])
+    assert.equal(h.calls.length, 2)
+    assert.equal(h.route().reason, 'uncertain-goal')
+    assert.equal(h.route().text, taskProgress([]))
+    assert.ok(h.route().text.endsWith(READ_ONLY))
+    assert.equal(isGenerated('user', h.route().text), true)
+    assert.notEqual(taskProgress([h.route().text]), h.route().text)
+  })
+}
+
+test('空目标的延续核查不能只引助手自述或把未复核的建议自动送出', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h)
+  const answer = '导出检查已结束。'
+  const invalid = JSON.stringify({ action: 'insight', issues: [{ goal: 1, evidence: answer, question: follow }] })
+  await log.generate(JSON.stringify(continuation), invalid, readOnlyChoice, gap)
+  assert.equal(context(h.calls[2]).候选校验[0].code, 'missing-evidence')
+  assert.equal(context(h.calls[3]).复核反馈[0].code, 'missing-evidence')
+  await h.tick(delay)
+  assert.deepEqual(h.sent.map(item => item.content[0].text), [taskProgress([])])
+})
+
+test('延续关联不足时复核可以否决，不能按整项目扩大任务', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h)
+  await log.generate(JSON.stringify(continuation), insight[0], readOnlyChoice, rejection('引用与已结束目标无关。'), gap)
+  assert.equal(context(h.calls[4]).复核反馈[0].reason, '引用与已结束目标无关。')
+  await h.tick(delay)
+  assert.deepEqual(h.sent.map(item => item.content[0].text), [taskProgress([])])
+})
+
+test('复核引用延续原话批准修改仍不生效，改写只能保持只读', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h)
+  const bad = JSON.stringify({ ...JSON.parse(approved), edit: { goal: 1, evidence: resume } })
+  await log.generate(JSON.stringify(continuation), insight[0], readOnlyChoice, bad, gap)
+  assert.equal(context(h.calls[4]).复核反馈[0].code, 'unverified-edit')
+  assert.equal(h.route().text, taskProgress([]))
+})
+
+test('空目标仍先判断用户停止，不催进度', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h, { later: '暂停一下。' })
+  await log.generate(JSON.stringify({ goals: [] }), JSON.stringify({ action: 'idle', stopReason: 'user-stop' }))
+  await h.tick(delay)
+  assert.equal(h.route().text, '')
+  assert.equal(h.sent.length, 0)
+})
+
+test('指代不能作为修改授权，改写和结案均不能绕过只读限制', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = afterShortRequest(h)
+  const choice = JSON.stringify({ ...JSON.parse(insight[1]), edit: { goal: 1, evidence: resume } })
+  await log.generate(JSON.stringify(continuation), insight[0], choice, gap)
+  assert.equal(context(h.calls.at(-1)).复核反馈[0].code, 'unverified-edit')
+  assert.equal(h.route().text, taskProgress([]))
+  log.begin(automatic(h.route().text))
+  log.result('bash', proof)
+  log.end('全部完成了。')
+  await log.generate(JSON.stringify(continuation), finish)
+  assert.equal(h.route().kind, 'nudge')
+  assert.notEqual(h.route().text, COMPLETION_QUESTION)
+  assert.ok(h.route().text.endsWith(READ_ONLY))
+})
+
+function auditOnly(log, original = auditRequest) {
+  log.begin(human(original))
+  log.change('create', { ...active, objective: readGoal.objective })
+  log.end('已列出缺口。')
+  log.round()
+  log.change('complete', readGoal)
+  log.end('审查结束。')
+}
+
+test('只读目标结案后连续自动轮超时，保留原约束，不能由缺口问句引入修改指令', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = timeline(h)
+  auditOnly(log)
+  const late = Promise.withResolvers()
+  await log.generate(classify, late.promise)
+  await h.tick(60000)
+  assert.equal(h.route().reason, 'decision-timeout')
+  await h.tick(delay)
+  const first = h.sent[0].content[0].text
+  assert.match(first, /只读核查/)
+  assert.doesNotMatch(first, /直接修复/)
+  log.begin(automatic(first))
+  log.compact()
+  log.end('已做过修改。')
+  await log.generate(gap)
+  const data = context(h.calls.at(-1))
+  assert.equal(data.已结束目标参考, readGoal.objective)
+  assert.deepEqual(data.用户原话.map(row => row.text), [auditRequest])
+  await h.tick(delay)
+  assert.equal(h.sent.length, 2)
+  assert.match(h.sent[1].content[0].text, /只读核查/)
+  assert.notEqual(h.sent[1].content[0].text, first)
+})
+
+const gapEdit = { goal: 1, evidence: gapRequest }
+const gapIntent = JSON.stringify({ goals: [1], edit: gapEdit })
+
+test('UI 会话查项目缺口，即使助手创建只读目标，结案后仍按用户原话推进修复，用户随后可叫停修改', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = timeline(h)
+  auditOnly(log, gapRequest)
+  await log.generate(gapIntent, gap)
+  const first = h.route().text
+  assert.match(first, /查项目缺口.*修复.*回归验证/)
+  assert.ok(!first.includes('仅限审查'))
+  assert.deepEqual(context(h.calls[0]).用户原话.map(r => r.text), [gapRequest])
+  assert.equal(context(h.calls[1]).原生目标.objective, readGoal.objective)
+  assert.equal(context(h.calls[1]).独立识别的项目目标.editGoal, 1)
+  await h.tick(delay)
+  log.begin(automatic(first))
+  log.compact()
+  log.end(evidence)
+  const repair = '导出结果缺页，请修复并用跨页订单验证。'
+  const choice = JSON.stringify({ ...JSON.parse(insight[1]), message: repair, edit: gapEdit })
+  await log.generate(insight[0], choice, JSON.stringify({ ...JSON.parse(approved), edit: gapEdit }))
+  assert.equal(context(h.calls[2]).已结束目标参考, readGoal.objective)
+  assert.equal(h.calls.length, 5)
+  for (const call of h.calls) assert.match(call.system, /查项目缺口.*修复.*回归验证/)
+  await h.tick(delay)
+  assert.deepEqual(h.sent.map(row => row.content[0].text), [first, repair])
+  log.begin(human('接下来只能汇报，保留代码原状。'))
+  log.end('已停止改动。')
+  await log.generate(JSON.stringify({ goals: [1], limits: [2], edit: null }), gap)
+  assert.match(h.route().text, /只读核查/)
+  assert.doesNotMatch(h.route().text, /修复/)
+})
+
+for (const stage of ['classify', 'plan']) {
+  test('UI 自动轮在 ' + stage + ' 超时时交回主会话核对原话，查缺口仍可修复，保留用户禁改条件', async t => {
+    const h = await host(t, { sessionAutoSend: true })
+    const log = timeline(h)
+    auditOnly(log, gapRequest)
+    const late = Promise.withResolvers()
+    await log.generate(...(stage === 'classify' ? [] : [gapIntent]), late.promise)
+    await h.tick(60000)
+    assert.equal(h.route().reason, 'decision-timeout')
+    late.resolve(gap)
+    await h.tick(delay)
+    const sent = h.sent[0].content[0].text
+    assert.match(sent, /核对我本人的原话.*查项目缺口.*修复.*回归验证/)
+    assert.match(sent, /明确.*限制/)
+    assert.match(sent, /只读核查/)
+    assert.equal(h.sent.length, 1)
+  })
+}
+
+test('用户明示不改，选择与复核都误将修改文案标成只读时，不把原始指令直接交给会话', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = timeline(h)
+  auditOnly(log)
+  log.begin(automatic('继续核查。'))
+  log.end(evidence)
+  const wrong = '请修改导出分页并验证。'
+  const selection = JSON.stringify({ ...JSON.parse(insight[1]), message: wrong, edit: null })
+  await log.generate(JSON.stringify({ goals: [1], limits: [1], edit: null }), insight[0], selection, approved)
+  const reviewed = JSON.parse(h.calls.at(-1).text.split('\n待审内容\n')[1])
+  assert.ok(reviewed.text.includes('「' + wrong + '」'))
+  assert.match(reviewed.text, /只读核查.*不修改/)
+  await h.tick(delay)
+  assert.deepEqual(h.sent.map(row => row.content[0].text), [reviewed.text])
+})
+
+test('明确开发授权可随原话复用，真实用户收窄范围后取消，不在磁盘存储授权', async t => {
+  const h = await host(t)
+  const log = timeline(h)
+  log.begin(human(edit.evidence))
+  log.change('create', active)
+  log.end('已检查。')
+  log.round()
+  log.change('complete', complete)
+  log.end('声明完成。')
+  await log.generate(withEdit, gap)
+  assert.match(h.route().text, /直接修复/)
+  assert.equal(h.projects.get(h.session.id).editSeq, undefined)
+  log.begin(automatic(h.route().text))
+  log.end('已复测。')
+  await log.generate(gap)
+  assert.match(h.route().text, /直接修复/)
+  log.begin(human('接下来只看报告。'))
+  log.end('看过了。')
+  await log.generate(JSON.stringify({ goals: [2], limits: [2], edit: null }), gap)
+  assert.equal(context(h.calls.at(-1)).已结束目标参考, undefined)
+  assert.match(h.route().text, /只读核查/)
+})
+
+test('复核即使批准，不能用自动提示、助手或复核自述补充修改授权', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = timeline(h)
+  auditOnly(log)
+  log.begin(automatic('请开发完整的导出功能。'))
+  log.end(evidence)
+  const badReview = JSON.stringify({ ...JSON.parse(approved), edit })
+  const proposed = pick(JSON.stringify({ action: 'insight', goal: 1, evidence, message: '修复导出分页问题。' }))
+  await log.generate(withEdit, ...proposed, badReview, gap)
+  assert.equal(context(h.calls.at(-1)).复核反馈[0].code, 'unverified-edit')
+  await h.tick(delay)
+  assert.match(h.sent[0].content[0].text, /只读核查/)
+})
+
 test('主会话自报完成后独立核查，跨轮恢复原话、执行结果和子任务，不让目标工具充当证据', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   const run = { id: 'child', parentSessionId: h.session.id, runId: 'inspection' }
   closeGoal(log, complete, evidence, () => {
@@ -107,7 +369,7 @@ test('主会话自报完成后独立核查，跨轮恢复原话、执行结果�
 })
 
 test('完成证据逐项可定位且通过复核才进入固定确认，下一轮明确完成后不循环', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, complete, proof)
   await log.generate(classify, finish, approved)
@@ -142,7 +404,7 @@ for (const [title, candidate, output] of [
 }
 
 test('模型报告阻塞时，只续发经独立复核的其他可做事项', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, blocked)
   await log.generate(classify, ...insight, approved)
@@ -157,7 +419,7 @@ for (const [label, answers] of [
   ['复核否决且未能重写', [...insight, rejection('依赖未获批准的发布。'), plan('nudge')]],
 ]) {
   test('阻塞后不得绕过授权 — ' + label, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const log = timeline(h)
     closeGoal(log, blocked)
     await log.generate(classify, ...answers)
@@ -169,7 +431,7 @@ for (const [label, answers] of [
 
 for (const goal of [active, { ...active, phase: 'paused' }, { ...blocked, blockedReason: { code: 'other', message: '其他阻塞' } }]) {
   test('保留原生接管 — ' + (goal.blockedReason?.code ?? goal.phase), async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const log = timeline(h)
     log.begin(human(request))
     log.change('create', goal)
@@ -183,7 +445,7 @@ for (const goal of [active, { ...active, phase: 'paused' }, { ...blocked, blocke
 }
 
 test('发送前目标版本变化且事件未到达时也撤销', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log)
   await log.generate(classify, ...insight, approved)
@@ -195,7 +457,7 @@ test('发送前目标版本变化且事件未到达时也撤销', async t => {
 })
 
 test('原生目标暂停再恢复，自动轮压缩仍能核对原始用户需求和跨轮证据', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   log.begin(human(request))
   log.change('create', active)
@@ -238,7 +500,7 @@ test('创建新目标不带入旧授权、子任务及交付证据', async t => 
 })
 
 test('原生目标跨过中止轮不能凭后续自动输入恢复已中断的工作', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   log.begin(human(request))
   log.change('create', active)
@@ -281,7 +543,7 @@ test('引用裁剪后的末尾证据仍指向真实事件，持久记录不包�
 })
 
 test('完成复核否决时不能靠自述收尾，保留疑点交给重写', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, complete, proof)
   const keep = '检查验证是否只覆盖了部分订单。'
@@ -293,7 +555,7 @@ test('完成复核否决时不能靠自述收尾，保留疑点交给重写', as
 })
 
 test('关闭单会话自动发送时，完成审查仍保留手动建议', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   assert.equal(await h.setSessionAuto(SESSION_OFF), 204)
   closeGoal(log)
@@ -305,7 +567,7 @@ test('关闭单会话自动发送时，完成审查仍保留手动建议', async
 })
 
 test('达到原生轮次上限仍审查完成声明，不改目标且允许复核后续发', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, { ...complete, maxGoalRounds: 1 })
   await log.generate(classify, ...insight, approved)
@@ -329,7 +591,7 @@ function reachLimit(h) {
 
 for (const timing of ['仍是 active', '轮末事件之后', '待发送期间']) {
   test('原生轮次用完后继续核对，整轮只发送一次 — ' + timing, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const log = reachLimit(h)
     if (timing === '轮末事件之后') log.change('block', exhausted)
     await log.generate(classify, ...insight, approved)
@@ -351,7 +613,7 @@ for (const timing of ['仍是 active', '轮末事件之后', '待发送期间'])
 }
 
 test('原生轮次用完可催进度，后续完成确认回复正常停止', async t => {
-  const h = await host(t, { autoSend: true, progressOnly: true })
+  const h = await host(t, { sessionAutoSend: true, progressOnly: true })
   const log = reachLimit(h)
   log.change('block', exhausted)
   await log.generate(classify, plan('nudge'), approved)
@@ -367,7 +629,7 @@ test('原生轮次用完可催进度，后续完成确认回复正常停止', as
 })
 
 test('最后一轮仍尊重暂停', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = reachLimit(h)
   log.change('pause', { ...lastRound, phase: 'paused', revision: 2 })
   await h.tick(delay)
@@ -376,7 +638,7 @@ test('最后一轮仍尊重暂停', async t => {
 })
 
 test('最后一轮的授权阻塞不能降级为普通催进度', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, { ...blocked, maxGoalRounds: 1 })
   await log.generate(classify, plan('nudge'))
@@ -387,7 +649,7 @@ test('最后一轮的授权阻塞不能降级为普通催进度', async t => {
 
 for (const off of [false, true]) {
   test('已' + (off ? '撤销' : '投递') + '后补到的原生轮次限制不会补发', async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const log = reachLimit(h)
     await log.generate(classify, ...insight, approved)
     if (off) h.route(h.route().seq)
@@ -400,7 +662,7 @@ for (const off of [false, true]) {
 }
 
 test('模型报告阻塞后只允许手动的建议不能自动降级成催促', async t => {
-  const h = await host(t, { autoSend: true })
+  const h = await host(t, { sessionAutoSend: true })
   const log = timeline(h)
   closeGoal(log, blocked)
   await log.generate(classify, ...insight, manual)
@@ -416,7 +678,7 @@ for (const [title, change] of [
   ['阻塞原因变化', h => { h.values.goal.goal = { ...blocked, blockedReason: { ...blocked.blockedReason, message: '无法取得订单' } } }],
 ]) {
   test('阻塞期间投递前取消 — ' + title, async t => {
-    const h = await host(t, { autoSend: true })
+    const h = await host(t, { sessionAutoSend: true })
     const log = timeline(h)
     closeGoal(log, blocked)
     await log.generate(classify, ...insight, approved)
@@ -519,4 +781,27 @@ test('同一目标跨轮取回后台执行结果，用原始输出事件定位�
     assert.ok(log.events[row.seq].data.message.content[0].text.startsWith(proof))
   }
   assert.equal(h.route().text, COMPLETION_QUESTION)
+})
+
+test('意图模型误把审查原话标为修改授权，判断超时只催进度，下一轮重新识别授权', async t => {
+  const h = await host(t, { sessionAutoSend: true })
+  const log = timeline(h)
+  auditOnly(log)
+  // 引文位置真实但语义分类错误，不能在后续判断未完成时直接要求改动。
+  const mistaken = JSON.stringify({ goals: [1], edit: { goal: 1, evidence: auditRequest } })
+  const pending = Promise.withResolvers()
+  await log.generate(mistaken, pending.promise)
+  await h.tick(60000)
+  assert.equal(h.route().reason, 'decision-timeout')
+  pending.resolve(gap)
+  await h.tick(delay)
+  const sent = h.sent[0].content[0].text
+  assert.match(sent, /只读核查/)
+  assert.doesNotMatch(sent, /直接修复/)
+  log.begin(automatic(sent))
+  log.end('已复核。')
+  await log.generate(classify, gap)
+  assert.deepEqual(Object.keys(context(h.calls.at(-2))), ['用户原话'])
+  assert.equal(context(h.calls.at(-1)).独立识别的项目目标.editGoal, null)
+  assert.match(h.route().text, /只读核查/)
 })

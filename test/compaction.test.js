@@ -13,7 +13,7 @@ const start = { type: 'turn/start' }
 const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
 const append = data => ({ type: 'user/message', surfaceOp: 'append', data })
 const compressed = { type: 'user/message', data: checkpoint }
-const options = { autoSend: true, autoFollowHours: 48 }
+const options = { sessionAutoSend: true, autoFollowHours: 48 }
 const delay = 5000
 
 // 原始日志保留被替换的消息，deriveMessages 只返回压缩后的视图。
@@ -30,6 +30,73 @@ function log(session, before, after = [], checkpointEvent = {}) {
   }
   return reads
 }
+
+function toolEvents(pair) {
+  return pair.map(message => ({
+    type: message.role === 'tool' ? 'tool/result' : 'assistant/message', data: { message }, surfaceOp: 'append',
+  }))
+}
+
+const original = '核对导出结果。'
+const failure = '订单金额断言未通过\n[exit code: 1]'
+const proof = '全部订单核对通过'
+const failedPair = tool(failure, { id: 'before', args: { command: 'check-orders' } })
+const passedPair = tool(proof, { id: 'after' })
+
+test('压缩前失败和压缩后局部成功都参与判断，不能用局部成功确认整个项目', async t => {
+  const h = await host(t)
+  log(h.session, [start, append(human(original)), ...toolEvents(failedPair)], toolEvents(passedPair))
+  await h.turn([checkpoint, ...passedPair, reply], plan('finish'), plan('nudge'))
+  const data = JSON.parse(h.calls[0].text)
+  assert.equal(data.本轮记录.failures, 1)
+  assert.equal(data.本轮记录.results, 1)
+  assert.deepEqual(data.本轮工具证据.map(row => row.result), [failure, proof])
+  assert.equal(h.route().kind, 'nudge')
+})
+
+test('跨检查点的调用和结果仍能配对，生成和复核都能定位原始证据', async t => {
+  const h = await host(t)
+  const [call, result] = toolEvents(passedPair)
+  log(h.session, [start, append(human(original)), call], [result])
+  await h.turn([checkpoint, passedPair[1], reply], plan('finish'), approved)
+  for (const call of h.calls) {
+    const data = JSON.parse(call.text.split('\n待审内容\n')[0])
+    assert.equal(data.本轮记录.missing, 0)
+    assert.deepEqual(data.本轮工具证据.map(row => row.result), [proof])
+  }
+  assert.equal(h.route().text, COMPLETION_QUESTION)
+})
+
+test('连续压缩只恢复最新输入之后被检查点覆盖的工具，不引入旧结果或重复计数', async t => {
+  const h = await host(t)
+  const discarded = tool('已撤回的工具输出', { id: 'discarded' })
+  const before = [
+    start, append(human('旧要求')), ...toolEvents(failedPair), append(human(original)),
+    ...toolEvents(passedPair), ...toolEvents(discarded),
+    { ...compressed, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 8 }, sourceEventSeqs: [1, 2, 3, 4, 5, 6] },
+  ]
+  log(h.session, before, [], { sourceEventSeqs: [9] })
+  await h.turn(visible, plan('finish'), approved)
+  const data = JSON.parse(h.calls[0].text)
+  assert.deepEqual(data.本轮工具证据.map(row => row.result), [proof])
+  assert.equal(data.本轮记录.results, 1)
+  assert.equal(data.本轮记录.failures, 0)
+  assert.ok(!h.calls[0].text.includes('已撤回的工具输出'))
+  assert.equal(h.route().text, COMPLETION_QUESTION)
+})
+
+test('压缩前同一调用重试成功，可以复核，项目引用指向重试的原始事件', async t => {
+  const h = await host(t)
+  const retry = tool(proof, { id: 'retry', args: { command: 'check-orders' } })
+  log(h.session, [start, append(human(original)), ...toolEvents(failedPair), ...toolEvents(retry)])
+  const finish = JSON.stringify({ action: 'finish', goal: 1, project: { goals: [1], verified: [{ goal: 1, evidence: proof }] } })
+  await h.turn(visible, finish, approved)
+  const data = JSON.parse(h.calls[0].text)
+  assert.equal(data.本轮记录.failures, 0)
+  assert.deepEqual(data.本轮工具证据.map(row => row.failed), [true, false])
+  assert.equal(h.route().text, COMPLETION_QUESTION)
+  assert.deepEqual(h.projects.get(h.session.id).verified, [{ goal: 1, seq: 5, offset: 0, length: proof.length }])
+})
 
 test('长轮次中途压缩后，恢复本轮最后的原话，保留压缩标志、工具证据和复核流程', async t => {
   const h = await host(t, options)
@@ -130,6 +197,29 @@ test('连续压缩时按各检查点实际覆盖的原消息恢复，模型仍�
   await h.turn(visible, plan('idle'))
   assert.deepEqual(JSON.parse(h.calls[0].text).用户原话, [{ id: 1, source: 'user', seq: 1, text }])
   assert.equal(h.route().kind, 'idle')
+  await h.tick(delay)
+  assert.equal(h.sent.length, 0)
+})
+
+test('连续压缩以实际覆盖的事件为准，保留编号早于前一检查点的用户限制与失败证据', async t => {
+  const h = await host(t, options)
+  const latest = '先只核查，等我确认。'
+  const before = [
+    start, append(human('更早的目标')), append(human(latest)), ...toolEvents(failedPair),
+    { ...compressed, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 }, sourceEventSeqs: [1] },
+    append(injections[0]),
+  ]
+  // 第一次替换后，消息顺序为检查点 5、输入 2、调用 3、返回 4、提醒 6。
+  log(h.session, before, [], {
+    surfaceOp: { op: 'replace', startSeq: 5, endSeq: 6 }, sourceEventSeqs: [5, 2, 3, 4, 6],
+  })
+  await h.turn(visible, JSON.stringify({ action: 'idle', stopReason: 'user-stop' }))
+  assert.equal(h.calls.length, 1)
+  const data = JSON.parse(h.calls[0].text)
+  assert.equal(data.最近对话.at(-1).text, latest)
+  assert.equal(data.本轮记录.failures, 1)
+  assert.deepEqual(data.本轮工具证据.map(row => row.result), [failure])
+  assert.equal(h.route().reason, 'user-stop')
   await h.tick(delay)
   assert.equal(h.sent.length, 0)
 })

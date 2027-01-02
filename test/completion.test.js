@@ -69,9 +69,29 @@ for (const [reason, evidence] of [
 
 test('相同调用修复后成功，可带两次结果复核', async t => {
   const h = await host(t)
-  await h.turn([...project, human('继续。'), ...tool('failed', { error: true }), ...tool('passed'), assistant('完成')], plan('finish'), approved)
+  const check = (result, description) => tool(result, { id: description, args: { description, command: 'test --all' } })
+  const failure = 'failed\n[exit code: 1]'
+  await h.turn([...project, human('继续。'), ...check(failure, '验证'), ...check('passed', '复测'), assistant('完成')], plan('finish'), approved)
   assert.equal(h.route().text, question)
-  assert.match(h.calls[1].text, /failed.*passed/)
+  assert.equal(h.calls.length, 2)
+  for (const call of h.calls) {
+    const input = JSON.parse(call.text.split('\n待审内容')[0])
+    const rows = input.本轮工具证据
+    assert.equal(input.本轮记录.failures, 0)
+    assert.deepEqual(rows.map(row => row.result), [failure, 'passed'])
+    assert.equal(rows[1].retryOf, rows[0].index)
+  }
+})
+
+test('启动、轮询、列举和联络子代理成功不能用作项目完成证据', async t => {
+  const h = await host(t)
+  const controls = ['subagent', 'subagent_fork', 'wait_agent', 'list_agents', 'send_message', 'interrupt_agent', 'list_subagent_models']
+  const messages = controls.flatMap(name => tool('ack', { name, id: name }))
+  await h.turn([human('请核对项目交付。'), ...messages, assistant('完成')], plan('finish'), plan('nudge'))
+  const data = JSON.parse(h.calls[0].text)
+  assert.equal(data.本轮记录.results, 0)
+  assert.equal(data.本轮工具证据.length, 0)
+  assert.equal(h.route().kind, 'nudge')
 })
 
 test('未关闭待办优先于助手声称完成', async t => {
